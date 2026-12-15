@@ -62,13 +62,16 @@ class SelectiveLookupLease:
         kv_cache_groups: Sequence[KVCacheGroupSpec],
         lookup_key_prefixes: Sequence[Sequence[str]],
         record_operation: _RecordOperation,
+        local_ssd: bool = False,
     ):
-        self._check_supported(store)
+        if not local_ssd:
+            self._check_supported(store)
         self.store = store
         self.token_dbs = token_dbs
         self.kv_cache_groups = kv_cache_groups
         self.lookup_key_prefixes = lookup_key_prefixes
         self.record_operation = record_operation
+        self.local_ssd = local_ssd
 
     @staticmethod
     def _check_supported(store: Any) -> None:
@@ -81,6 +84,8 @@ class SelectiveLookupLease:
 
     def probe(self, keys: list[str]) -> list[int]:
         """Existence of `keys`, without granting a lease."""
+        if self.local_ssd:
+            return self.store.batch_probe_local_ssd(keys)
         return self.store.batch_probe_key(keys)
 
     def lease_hit(
@@ -177,7 +182,11 @@ class SelectiveLookupLease:
             return set()
         start = time.perf_counter()
         try:
-            res = self.store.batch_is_exist(keys)
+            res = (
+                self.store.batch_is_exist_local_ssd(keys)
+                if self.local_ssd
+                else self.store.batch_is_exist(keys)
+            )
         except Exception as e:
             self._record_lease_error(start, len(keys), len(keys))
             raise _LeaseFailedError(f"lease RPC raised: {e}") from e

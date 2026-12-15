@@ -1252,7 +1252,7 @@ class _LeaseTrackingStore(_DictStore):
         return super().batch_is_exist(keys)
 
 
-def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
+def _full_plus_mamba_worker(store, *, partial_hash_hits=False, direct=False):
     """Full-attention + align-mode Mamba worker on `store`."""
     full = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
     mamba = MambaSpec(
@@ -1285,6 +1285,14 @@ def _full_plus_mamba_worker(store, *, partial_hash_hits=False):
         **({"cache_hit_alignment_tokens": 4} if partial_hash_hits else {}),
     )
     vllm_config = _minimal_vllm_config(cache_block_size=16)
+    if direct:
+        vllm_config.kv_transfer_config.kv_role = "kv_consumer"
+        vllm_config.kv_transfer_config.kv_connector_extra_config = dict(
+            kv_transfer_mode="tutti_xfer_required",
+            tutti_xfer_config_path="runtime.yaml",
+            enable_ssd_offload=True,
+            ssd_offload_path="/ssd",
+        )
     if partial_hash_hits:
         # Hash unit 4 < Mamba block 16 enables partial hash hits.
         vllm_config.cache_config.prefix_match_unit = 4
@@ -1311,6 +1319,31 @@ def _store_full_history(worker, store):
             for key in _store_keys(worker, g_idx, h):
                 store._data[key] = b"x"
     return hs
+
+
+@pytest.mark.parametrize("selective", [False, True])
+def test_direct_lookup_excludes_memory_only_tail(monkeypatch, selective):
+    class LocalStore(_LeaseTrackingStore):
+        def batch_probe_local_ssd(self, keys):
+            return [int(k in self.local) for k in keys]
+
+        def batch_is_exist_local_ssd(self, keys):
+            self.lease_calls.append(list(keys))
+            return [int(k in self.local) for k in keys]
+
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", str(int(selective)))
+    store = LocalStore()
+    worker = _full_plus_mamba_worker(store, direct=True)
+    hashes = _store_full_history(worker, store)
+    store.local = set(store._data) - set(_store_keys(worker, 1, hashes[-1]))
+    assert worker.lookup(num_tokens=65, block_hashes=hashes).hit_length == 48
+    assert not store.probed
+    assert len(store.lease_calls) == 1
+    if selective:
+        expected = [k for h in hashes[:3] for k in _store_keys(worker, 0, h)]
+        assert set(store.lease_calls[0]) == set(
+            expected + _store_keys(worker, 1, hashes[2])
+        )
 
 
 def test_lookup_leases_every_probed_key_by_default():

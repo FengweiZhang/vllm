@@ -46,7 +46,8 @@ Create a JSON configuration file (e.g., `mooncake_config.json`):
   "local_buffer_size": "4GB",
   "protocol": "rdma",
   "device_name": "",
-  "enable_offload": false
+  "enable_offload": false,
+  "ssd_offload_path": ""
 }
 ```
 
@@ -68,6 +69,9 @@ Create a JSON configuration file (e.g., `mooncake_config.json`):
   large prefills do not exceed the owner's SSD-write budget. Set this together
   with the matching `--enable_offload=true` flag on `mooncake_master` and on
   the external `mooncake_client` (if any).
+- `ssd_offload_path`: Optional local SSD offload directory. Set it when using
+  direct SSD-to-HBM restore so the Store client and tutti-xfer Runtime resolve
+  the same published controller view.
 - `tenant_id`: Optional Mooncake tenant namespace. Producers and consumers
   that should share store data must use the same tenant id. Default:
   `"default"`.
@@ -88,6 +92,56 @@ Use MooncakeStoreConnector to offload KV cache to CPU memory, extending the effe
 MOONCAKE_CONFIG_PATH=mooncake_config.json \
 vllm serve meta-llama/Llama-3.1-8B-Instruct \
     --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}'
+```
+
+### Direct SSD-to-HBM KV Restore
+
+MooncakeStoreConnector can restore a complete local SSD KV object directly
+into registered GPU KV-cache memory with tutti-xfer. Build Mooncake Store with
+`STORE_USE_TUTTI_XFER=ON`, install the CUDA-enabled extension, and configure
+`mooncake_master` with `--enable_offload=true --offload_on_evict=false
+--promotion_on_hit=false`. In the Mooncake JSON config, use `mode="embedded"`,
+set `enable_offload` to `true` and point `ssd_offload_path` at a dedicated
+directory in the controller view published by `snvme_daemon`.
+
+The consumer needs lookup and asynchronous loading with `save_decode_cache`
+disabled. A GPU configuration uses the following transfer options.
+
+```json
+{
+  "kv_connector": "MooncakeStoreConnector",
+  "kv_role": "kv_consumer",
+  "kv_connector_extra_config": {
+    "enable_lookup": true,
+    "load_async": true,
+    "kv_transfer_mode": "tutti_xfer_required",
+    "tutti_xfer_config_path": "/etc/mooncake/tutti-xfer.yaml",
+    "tutti_xfer_initiator": "gpu"
+  }
+}
+```
+
+`tutti_xfer_initiator` accepts `gpu` or `cpu`. GPU mode submits each planned
+batch on a CUDA stream and polls its handle before reporting KV blocks ready.
+The consumer loads only complete local SSD replicas owned by its Store client.
+Both ordinary lookup and selective lease check the bucket and file layout.
+The runtime YAML must allocate queues for the selected initiator and enough
+contexts for one complete KV object. Each registered allocation needs a 64 KiB
+aligned base. File offsets, slice addresses and lengths must be multiples of
+the NVMe command size. New buckets from the direct Store pad the key field to
+align the value. Objects requiring checksum verification are ineligible.
+
+For a single-GPU check, use a fresh master, a fresh SSD directory and
+`MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS=true`. Set `MOONCAKE_CONFIG_PATH`
+to the embedded Store configuration. With 4 KiB commands and the default
+Qwen2.5-0.5B layout, 48 contexts per request fit two blocks. The example
+seeds the owner's Store from a reference generation, clears local KV storage,
+and checks 128 externally cached tokens, the restored bytes and greedy output.
+
+```bash
+VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_BATCH_INVARIANT=1 \
+  uv run python examples/disaggregated/mooncake_store/verify_tutti_xfer.py \
+  --runtime /etc/mooncake/tutti-xfer.yaml --initiator gpu
 ```
 
 ### Disaggregated Prefill-Decode (XpYd)

@@ -18,7 +18,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -1231,6 +1231,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         request_queue: queue.Queue[Any] | None = None,
         group_participates: Sequence[bool] | None = None,
         is_hma_required: bool = False,
+        direct_initiator: str | None = None,
     ):
         super().__init__(
             store,
@@ -1263,6 +1264,120 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             )
         )
         self.coord = coord
+        self.direct_initiator = direct_initiator
+        self.gpu_stream = torch.cuda.Stream() if direct_initiator == "gpu" else None
+        self._loads: list[Iterator[bool]] = []
+        self.direct_error: Exception | None = None
+
+    def run(self):
+        if not self.direct_initiator:
+            return super().run()
+        self.ready_event.set()
+        stopping = False
+        try:
+            while self._loads or not stopping:
+                if not stopping:
+                    try:
+                        request = self.request_queue.get(block=not self._loads)
+                    except queue.Empty:
+                        pass
+                    else:
+                        if request is None:
+                            self.request_queue.task_done()
+                            stopping = True
+                        else:
+                            self._handle_request(request)
+                # Advance each request once, even when no new work arrives.
+                self._loads = [load for load in self._loads if next(load, False)]
+                if self._loads:
+                    time.sleep(0.0001)
+        except Exception as exc:
+            # A query exception can leave DMA active. Keep the generators and
+            # their handles alive and surface the failure on the worker thread.
+            self.direct_error = exc
+            logger.exception("Mooncake direct load stopped")
+
+    def _load_direct(
+        self,
+        req_id: str,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        block_ids: list[int],
+    ) -> Iterator[bool]:
+        start = time.perf_counter()
+        failed: set[int] = set()
+        try:
+            plan = self.store.plan_get_batches(keys, addrs, sizes)
+            failed.update(plan.errors)
+            batches = iter(plan.batches)
+        except Exception:
+            logger.exception("Mooncake plan failed for %s", req_id)
+            failed.update(range(len(keys)))
+            batches = iter(())
+
+        def record(batch, values):
+            if len(values) != len(batch.indices):
+                failed.update(batch.indices)
+                return
+            for i, value in zip(batch.indices, values, strict=True):
+                if value != sum(sizes[i]):
+                    failed.add(i)
+
+        pending: dict[Any, Any] = {}
+        batch = next(batches, None)
+        retries = 0
+        while batch is not None or pending:
+            for handle, submitted in list(pending.items()):
+                values = self.store.query_batch_get(handle)
+                if values is not None:
+                    record(submitted, values)
+                    del pending[handle]
+            while batch is not None:
+                busy = False
+                if self.gpu_stream is None:
+                    values = self.store.batch_get_into_multi_buffers(batch)
+                    # OBJECT_REPLICA_BUSY is only returned before CPU launch.
+                    busy = values == [-714] * len(batch.indices)
+                    if not busy:
+                        record(batch, values)
+                else:
+                    try:
+                        handle = self.store.submit_batch_get_into_multi_buffers(
+                            batch, self.gpu_stream.cuda_stream
+                        )
+                    except BlockingIOError:
+                        busy = True
+                    else:
+                        if isinstance(handle, int):
+                            failed.update(batch.indices)
+                        else:
+                            pending[handle] = batch
+                if busy:
+                    retries += 1
+                    if retries <= 1000:
+                        break
+                    failed.update(batch.indices)
+                retries = 0
+                batch = next(batches, None)
+            if batch is not None or pending:
+                yield True
+
+        if failed:
+            logger.warning(
+                "Direct KV load for %s failed at indices %s", req_id, sorted(failed)
+            )
+            self._report_load_error(req_id, [block_ids[i] for i in failed])
+        self._record_operation(
+            "load_get",
+            start,
+            len(keys),
+            num_bytes=_sum_batch_bytes(sizes),
+            status="partial_failure" if failed else "ok",
+            num_failed_keys=len(failed),
+        )
+        self.set_finished_request(req_id)
+        self.request_queue.task_done()
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
@@ -1359,6 +1474,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         size_list_c = _rotate_list(size_list, rotation)
         block_id_list_c = _rotate_list(block_id_list, rotation)
 
+        if self.direct_initiator:
+            self._loads.append(
+                self._load_direct(
+                    req_id, key_list_c, addr_list_c, size_list_c, block_id_list_c
+                )
+            )
+            return
+
         load_batches = [
             (
                 key_list_c,
@@ -1420,6 +1543,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         current_batch_keys: list[str] = key_list_c
         current_batch_block_ids: list[int] = block_id_list_c
         batch_bytes = 0
+        load_get_start = time.perf_counter()
         try:
             for (
                 batch_keys,
@@ -1496,6 +1620,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
+
+    direct_initiator: str | None = None
 
     @staticmethod
     def _create_mem_pool(
@@ -1578,6 +1704,18 @@ class MooncakeStoreWorker:
             self.kv_role in ("kv_producer", "kv_both") or self.save_decode_cache
         )
         self.load_async = extra_config.get("load_async", True)
+        if extra_config.get("kv_transfer_mode") == "tutti_xfer_required":
+            if (
+                self.kv_role != "kv_consumer"
+                or self.can_put
+                or not self.load_async
+                or not extra_config.get("enable_lookup", True)
+            ):
+                raise ValueError(
+                    "tutti-xfer requires a load-only kv_consumer "
+                    "with lookup and async loading enabled"
+                )
+            self.direct_initiator = extra_config.get("tutti_xfer_initiator", "cpu")
         # Mirrors MooncakeStoreConnector._capacity_only.
         self._capacity_only = (
             self.kv_role == "kv_consumer"
@@ -1602,7 +1740,7 @@ class MooncakeStoreWorker:
         self.store = MooncakeDistributedStore()
         local_ip = get_ip()
         local_hostname = rdma_utils.get_requester_local_hostname(local_ip)
-        setup_mooncake_store(self.store, store_config, local_hostname)
+        setup_mooncake_store(self.store, store_config, local_hostname, extra_config)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -1656,7 +1794,7 @@ class MooncakeStoreWorker:
 
         self.disk_offload_buffer_budget_bytes = (
             DEFAULT_MOONCAKE_DISK_STAGING_BUFFER_BYTES
-            if store_config.enable_offload
+            if store_config.enable_offload and not self.direct_initiator
             else None
         )
 
@@ -1730,6 +1868,7 @@ class MooncakeStoreWorker:
                 self._kv_cache_groups,
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
+                local_ssd=bool(self.direct_initiator),
             )
 
     def _select_store_layout(
@@ -2094,6 +2233,10 @@ class MooncakeStoreWorker:
                 region_len = cache_storage.nbytes()
                 ret = self.store.register_buffer(base_addr, region_len)
                 if ret != 0:
+                    if self.direct_initiator:
+                        raise RuntimeError(
+                            f"Mooncake KV registration failed at {base_addr:#x}: {ret}"
+                        )
                     logger.error(
                         "register_buffer failed for addr %#x len %d: %d",
                         base_addr,
@@ -2269,6 +2412,7 @@ class MooncakeStoreWorker:
                     for group in self._kv_cache_groups
                 ],
                 is_hma_required=self._is_hma_required,
+                direct_initiator=self.direct_initiator,
             )
             recv_thread.name = f"KVCacheStoreRecvingThread-{i}"
             recv_thread.start()
@@ -2282,6 +2426,8 @@ class MooncakeStoreWorker:
 
     def unregister_kv_caches(self) -> None:
         """Unregister device KV buffers after the engine has drained transfers."""
+        if self.direct_initiator and self.recv_request_queue.unfinished_tasks:
+            raise RuntimeError("Mooncake direct reads are still active")
         for addr in self._device_regions.keys() - self._released_regions:
             if self.store.unregister_buffer(addr) != 0:
                 raise RuntimeError(f"Mooncake unregister_buffer failed for {addr:#x}")
@@ -2354,8 +2500,16 @@ class MooncakeStoreWorker:
         # on a `finished_sending` signal to get its blocks back.
         done_sending: set[str] = set()
         done_recving: set[str] = set()
+        if self.direct_initiator and self.recv_request_queue.unfinished_tasks:
+            # A single-process engine may poll in a tight loop while the
+            # receive thread needs the GIL after each native submit/query.
+            time.sleep(0)
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
+                if self.direct_initiator and recv_thread.direct_error:
+                    raise RuntimeError(
+                        "Mooncake direct read failed"
+                    ) from recv_thread.direct_error
                 done_recving |= recv_thread.get_and_clear_finished_requests()
 
         logger.debug(
@@ -2508,11 +2662,12 @@ class MooncakeStoreWorker:
         if not candidate_keys:
             return MooncakeLookupResult(0)
 
-        exists_fn = (
-            self.store.batch_is_exist
-            if self._selective_lease is None
-            else self._selective_lease.probe
-        )
+        if self._selective_lease is not None:
+            exists_fn = self._selective_lease.probe
+        elif self.direct_initiator:
+            exists_fn = self.store.batch_is_exist_local_ssd
+        else:
+            exists_fn = self.store.batch_is_exist
         lookup_start = time.perf_counter()
         try:
             res = exists_fn(candidate_keys)
@@ -2670,6 +2825,20 @@ class MooncakeStoreWorker:
         """
         store = getattr(self, "store", None)
         if store is None:
+            return
+        if self.direct_initiator:
+            for thread in self.kv_recv_threads:
+                if thread.is_alive():
+                    thread.request_queue.put(None)
+            for thread in self.kv_recv_threads:
+                thread.join(timeout=30)
+                if thread.is_alive() or thread.direct_error:
+                    raise RuntimeError(
+                        "Mooncake direct reads failed to drain"
+                    ) from thread.direct_error
+            if store.close() != 0:
+                raise RuntimeError("Mooncake direct Store close failed")
+            self.store = None
             return
         self.store = None
         deadline = time.monotonic() + 5.0

@@ -39,6 +39,7 @@ class MooncakeStoreConfig:
     # ``device_name`` of each physical GPU's store client, indexed by
     # physical GPU ID. Replaces ``device_name`` when set.
     device_name_per_gpu: list[str] | None = None
+    ssd_offload_path: str = ""
 
     def __post_init__(self) -> None:
         if self.mode not in ("embedded", "standalone-store"):
@@ -79,6 +80,7 @@ class MooncakeStoreConfig:
                 config.get("local_buffer_size", DEFAULT_LOCAL_BUFFER_SIZE)
             ),
             enable_offload=bool(config.get("enable_offload", False)),
+            ssd_offload_path=config.get("ssd_offload_path", ""),
             tenant_id=_normalize_tenant_id(config.get("tenant_id", DEFAULT_TENANT_ID)),
             device_name_per_gpu=config.get("device_name_per_gpu"),
         )
@@ -155,12 +157,47 @@ def _device_name_for_current_gpu(config: MooncakeStoreConfig) -> str:
 
 
 def setup_mooncake_store(
-    store: Any, config: MooncakeStoreConfig, local_hostname: str
+    store: Any,
+    config: MooncakeStoreConfig,
+    local_hostname: str,
+    extra_config: dict[str, Any] | None = None,
 ) -> None:
     """Initialize a native Store, preserving explicit tenant configuration."""
-    setup_kwargs: dict[str, str] = {}
+    extra_config = extra_config or {}
+    setup_kwargs: dict[str, Any] = {}
     if config.tenant_id != DEFAULT_TENANT_ID:
         setup_kwargs["tenant_id"] = config.tenant_id
+    kv_transfer_mode = extra_config.get("kv_transfer_mode", "")
+    if kv_transfer_mode:
+        if kv_transfer_mode != "tutti_xfer_required":
+            raise ValueError(f"Unsupported kv_transfer_mode: {kv_transfer_mode!r}")
+        enable_ssd_offload = bool(
+            extra_config.get("enable_ssd_offload", config.enable_offload)
+        )
+        ssd_offload_path = extra_config.get(
+            "ssd_offload_path",
+            config.ssd_offload_path
+            or os.getenv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH", ""),
+        )
+        if not enable_ssd_offload or not ssd_offload_path:
+            raise ValueError(
+                "tutti_xfer_required needs SSD offload and a local SSD path"
+            )
+        if config.mode != "embedded":
+            raise ValueError("tutti-xfer requires an embedded local SSD owner")
+        runtime = extra_config.get("tutti_xfer_config_path")
+        initiator = extra_config.get("tutti_xfer_initiator", "cpu")
+        if not runtime or initiator not in ("cpu", "gpu"):
+            raise ValueError(
+                "tutti-xfer requires a runtime YAML and cpu or gpu initiator"
+            )
+        setup_kwargs.update(
+            enable_ssd_offload=True,
+            ssd_offload_path=ssd_offload_path,
+            kv_transfer_mode=kv_transfer_mode,
+            tutti_xfer_config_path=runtime,
+            tutti_xfer_initiator=initiator,
+        )
     ret = store.setup(
         local_hostname,
         config.metadata_server,

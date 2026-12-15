@@ -10,7 +10,7 @@ import queue
 import sys
 import threading
 import types
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -218,6 +218,7 @@ def _make_store_recving_thread(
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
+    direct_initiator: str | None = None,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 
@@ -241,8 +242,10 @@ def _make_store_recving_thread(
         coord=coord,
         disk_offload_buffer_budget_bytes=disk_offload_buffer_budget_bytes,
         is_hma_required=is_hma_required,
+        direct_initiator=direct_initiator,
     )
-    thread.request_queue.task_done = MagicMock()
+    if not direct_initiator:
+        thread.request_queue.task_done = MagicMock()
     return thread
 
 
@@ -798,6 +801,47 @@ def test_setup_passes_the_current_gpus_device_names(
     assert store.setup.call_args.args[5] == expected
     if physical_gpu is None:
         platform.visible_device_id_to_physical_device_id.assert_not_called()
+
+
+def test_setup_passes_tutti_xfer_and_local_ssd_options():
+    config = _make_config(
+        enable_offload=True,
+        ssd_offload_path="/mnt/ssd/mooncake",
+        tenant_id="tenant-a",
+    )
+    store = MagicMock()
+    store.setup.return_value = 0
+    extra_config = {
+        "kv_transfer_mode": "tutti_xfer_required",
+        "tutti_xfer_config_path": "/etc/mooncake/tutti-xfer.yaml",
+        "tutti_xfer_initiator": "gpu",
+    }
+
+    mooncake_store.setup_mooncake_store(store, config, "host", extra_config)
+
+    assert store.setup.call_args.kwargs == {
+        "tenant_id": "tenant-a",
+        "enable_ssd_offload": True,
+        "ssd_offload_path": "/mnt/ssd/mooncake",
+        "kv_transfer_mode": "tutti_xfer_required",
+        "tutti_xfer_config_path": "/etc/mooncake/tutti-xfer.yaml",
+        "tutti_xfer_initiator": "gpu",
+    }
+
+
+def test_setup_requires_a_local_ssd_path_for_tutti_xfer():
+    config = _make_config()
+    store = MagicMock()
+
+    with pytest.raises(ValueError, match="local SSD path"):
+        mooncake_store.setup_mooncake_store(
+            store,
+            config,
+            "host",
+            {"kv_transfer_mode": "tutti_xfer_required"},
+        )
+
+    store.setup.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -2040,6 +2084,74 @@ def test_stale_store_job_cannot_touch_a_reused_request_id():
     assert "req-a" not in thread._skip_store_requests
     assert thread._get_retry_token_ids(stale) is None
     assert thread._get_retry_token_ids(live) == (32, list(range(32, 64)))
+
+
+@pytest.mark.parametrize("initiator", ["cpu", "gpu"])
+def test_direct_load_drains_pending_batches_and_maps_rotated_failures(initiator):
+    @dataclass
+    class Batch:
+        indices: list[int]
+
+    @dataclass
+    class Plan:
+        batches: list[Batch]
+        errors: dict[int, int]
+
+    class DirectStore:
+        def __init__(self):
+            self.first = Batch([0, 2])
+            self.busy = True
+            self.second_done = threading.Event()
+            self.release_first = threading.Event()
+
+        def plan_get_batches(self, keys, addrs, sizes):
+            if len(keys) == 3:
+                return Plan([self.first], {1: -704})
+            return Plan([Batch([0])], {})
+
+        def batch_get_into_multi_buffers(self, batch):
+            if self.busy:
+                self.busy = False
+                return [-714, -714]
+            if batch is self.first:
+                return [256, -1]
+            self.second_done.set()
+            return [256]
+
+        def submit_batch_get_into_multi_buffers(self, batch, stream):
+            assert stream
+            if self.busy:
+                self.busy = False
+                raise BlockingIOError
+            return (batch is self.first,)
+
+        def query_batch_get(self, handle):
+            if handle[0]:
+                return [256, -1] if self.release_first.is_set() else None
+            self.second_done.set()
+            return [256]
+
+    store = DirectStore()
+    thread = _make_store_recving_thread(store, tp_rank=1, direct_initiator=initiator)
+    thread.start()
+    try:
+        thread.add_request(_make_load_req("a", [b"a", b"b", b"c"], token_len=48))
+        thread.add_request(_make_load_req("b", [b"d"], token_len=16))
+        assert store.second_done.wait(5)
+        finished = thread.get_and_clear_finished_requests()
+        if initiator == "gpu":
+            assert "a" not in finished
+            assert not thread.get_and_clear_block_ids_with_load_errors()
+    finally:
+        store.release_first.set()
+        thread.request_queue.put(None)
+        thread.join(5)
+    assert not thread.is_alive()
+    assert thread.direct_error is None
+    assert not thread.request_queue.unfinished_tasks
+    assert finished | thread.get_and_clear_finished_requests() == {"a", "b"}
+    # Rotation by one maps the plan's failed indices 1 and 2 to blocks 2 and 0.
+    assert thread.get_and_clear_block_ids_with_load_errors() == {0, 2}
 
 
 def test_store_recving_thread_reports_failed_block_ids():
