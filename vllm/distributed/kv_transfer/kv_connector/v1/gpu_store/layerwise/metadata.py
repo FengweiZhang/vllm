@@ -202,6 +202,7 @@ class SharedBlockData:
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)
+    recomputed_tail_rows: list[int] = field(default_factory=list)
 
 
 @dataclass

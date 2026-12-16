@@ -136,11 +136,15 @@ class LayerBatchBuilder:
         num_layers: int,
         group_id: int = 0,
         layer_byte_offset: int = 0,
+        block_tokens: int = 0,
+        tail_ranges: dict[int, list[tuple[int, int]]] | None = None,
     ) -> None:
         self.page_size_bytes = page_size_bytes
         self.num_layers = num_layers
         self.group_id = group_id
         self.layer_byte_offset = layer_byte_offset
+        self.block_tokens = block_tokens
+        self.tail_ranges = tail_ranges or {}
         self._block_len_np = np.asarray(
             token_database.group_block_len[group_id], dtype=np.int64
         )
@@ -428,6 +432,7 @@ class LayerBatchBuilder:
         is_last_chunks: list[bool | None] = []
         all_load_keys: list[str] = []
         seen_save_keys: set[str] = set()
+        recomputed_tail_rows: list[int] = []
 
         for block_range in task.block_ranges:
             request = block_range.request
@@ -456,6 +461,19 @@ class LayerBatchBuilder:
                     f"does not cover requested range [{block_range.start_block}, "
                     f"{block_range.end_block}) with offset {key_block_offset}"
                 )
+
+            load = request.load_spec
+            if (
+                not is_save
+                and self.tail_ranges
+                and load is not None
+                and load.pool_hit_tokens == load.kvpool_cached_tokens + 1
+                and load.pool_hit_tokens % self.block_tokens == 0
+            ):
+                tail = load.pool_hit_tokens // self.block_tokens - 1 - key_block_offset
+                if key_start <= tail < key_end and request_keys[tail] is not None:
+                    preceding = sum(k is not None for k in request_keys[key_start:tail])
+                    recomputed_tail_rows.append(len(block_ids) + preceding)
 
             for block_id, key in zip(
                 request_block_ids[block_range.start_block : block_range.end_block],
@@ -490,6 +508,7 @@ class LayerBatchBuilder:
             block_ids_arr=np.asarray(block_ids, dtype=np.int64),
             block_gvas_arr=None,
             block_keys=block_keys,
+            recomputed_tail_rows=recomputed_tail_rows,
             req_ids=req_ids,
             is_last_chunks=is_last_chunks,
             load_keys=all_load_keys,
@@ -521,7 +540,7 @@ class LayerBatchBuilder:
             all_buffers = (
                 layer_base_addrs + shared.block_ids_arr[:, None] * layer_block_stride
             ).tolist()
-            return LayerRangeReqMeta(
+            meta = LayerRangeReqMeta(
                 req_ids=shared.req_ids,
                 layer_id=layer_id,
                 block_ids=shared.block_ids_arr.tolist(),
@@ -531,6 +550,22 @@ class LayerBatchBuilder:
                 all_offsets=[offsets.copy() for _ in shared.block_ids_arr],
                 load_keys=shared.load_keys,
             )
+            # CUDA's KV update can run before the connector waits on the GET.
+            # Never overwrite the token being recomputed for the final logits.
+            if shared.recomputed_tail_rows:
+                runs = [
+                    (i, delta, length)
+                    for i, base in enumerate(layer_base_addrs)
+                    for delta, length in self.tail_ranges.get(
+                        int(base), [(0, sizes[i])]
+                    )
+                ]
+                for row in shared.recomputed_tail_rows:
+                    buffers = meta.all_buffers[row]
+                    meta.all_buffers[row] = [buffers[i] + d for i, d, _ in runs]
+                    meta.all_offsets[row] = [offsets[i] + d for i, d, _ in runs]
+                    meta.all_sizes[row] = [length for _, _, length in runs]
+            return meta
 
         assert shared.block_gvas_arr is not None
         addr_array, size_array, gvas_array = self._build_transfer_arrays(

@@ -478,6 +478,39 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for layer, sources in prefetch_layer_map.items()
         }
 
+    def _cuda_tail_ranges(self, group_id: int) -> dict[int, list[tuple[int, int]]]:
+        """Map dense CUDA page bases to byte runs excluding the final token."""
+        ranges = {}
+        block_tokens = self.grouped_block_size[group_id]
+        bases = set(self.group_kv_caches_base_addr[group_id])
+        for cache in self.kv_caches.values():
+            # State tuples and compressed pages have their own replay rules.
+            if not isinstance(cache, torch.Tensor) or cache.ndim != 4:
+                continue
+            blocks, heads, tokens, width = cache.shape
+            if not cache.numel() or tokens <= 1 or cache.data_ptr() not in bases:
+                continue
+            scale = blocks // self.num_blocks
+            if tokens * scale != block_tokens:
+                continue
+            row = width * cache.element_size()
+            for part in self._as_cache_tuple(cache):
+                # Head-strided pages have already been split into [B,N,C].
+                part_heads = heads if part.ndim == 4 else 1
+                page = part_heads * tokens * row
+                last = (scale - 1) * page
+                if part.stride(-2) == width:
+                    runs = [
+                        (last + h * tokens * row, (tokens - 1) * row)
+                        for h in range(part_heads)
+                    ]
+                else:
+                    runs = [(last, (tokens - 1) * part_heads * row)]
+                if last:
+                    runs.insert(0, (0, last))
+                ranges[part.data_ptr()] = runs
+        return ranges
+
     def _build_group_layer_builders(self) -> list[LayerBatchBuilder]:
         builders = []
         # Sync layerwise_key_layers with the (possibly updated) num_layers.
@@ -524,6 +557,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     group_num_layers,
                     group_id=group_id,
                     layer_byte_offset=layer_byte_offset,
+                    block_tokens=self.grouped_block_size[group_id]
+                    if self.use_block_key_layerwise
+                    else 0,
+                    tail_ranges=self._cuda_tail_ranges(group_id)
+                    if self.use_block_key_layerwise
+                    else None,
                 )
             )
         return builders
