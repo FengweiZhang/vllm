@@ -233,6 +233,12 @@ KVConnectorFactory.register_connector(
     "MooncakeConnector",
 )
 KVConnectorFactory.register_connector(
+    "GPUStoreConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.gpu_store_connector",
+    "GPUStoreConnector",
+)
+
+KVConnectorFactory.register_connector(
     "MooncakeStoreConnector",
     "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector",
     "MooncakeStoreConnector",
