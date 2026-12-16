@@ -22,9 +22,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import 
     BatchResultShapeError,
     require_aligned_batch_results,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.layerwise_keys import (
-    LayerwiseKeyBuilder,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -39,6 +36,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
 )
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
+
+from ..backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+)
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
@@ -106,13 +107,15 @@ def _mooncake_exist_options_class() -> type | None:
 
 @functools.lru_cache(maxsize=1)
 def _mooncake_supports_exist_prefetch() -> bool:
-    """True when is_exist / batch_is_exist accept ``ExistOptions`` (RFC #2213, kvcache-ai/Mooncake#4272)."""
+    """True when is_exist / batch_is_exist accept ``ExistOptions`` (RFC #2213,
+    kvcache-ai/Mooncake#4272)."""
     return _mooncake_exist_options_class() is not None
 
 
 @functools.lru_cache(maxsize=1)
 def _mooncake_setup_has_config_dict() -> bool:
-    """True when ``setup()`` has the config-dict overload that takes the prefetch keys (kvcache-ai/Mooncake#4272)."""
+    """True when ``setup()`` has the config-dict overload that takes the prefetch keys
+    (kvcache-ai/Mooncake#4272)."""
     try:
         from mooncake.store import MooncakeDistributedStore  # type: ignore
 
@@ -183,14 +186,17 @@ def _resolve_ssd_prefetch(
     enabled = bool(getattr(config, "enable_ssd_prefetch", False))
     if enabled and not _mooncake_supports_exist_prefetch():
         logger.warning(
-            "enable_ssd_prefetch is true, but the installed Mooncake does not support ExistOptions on "
-            "batch_is_exist / is_exist (kvcache-ai/Mooncake#4272; concept from RFC #2213). Upgrade Mooncake "
+            "enable_ssd_prefetch is true, but the installed Mooncake does not "
+            "support ExistOptions on "
+            "batch_is_exist / is_exist (kvcache-ai/Mooncake#4272; concept from RFC "
+            "#2213). Upgrade Mooncake "
             "to a version that implements this feature. Prefetch will be disabled."
         )
         enabled = False
     elif enabled and not _mooncake_setup_has_config_dict():
         logger.warning(
-            "enable_ssd_prefetch is true, but the installed Mooncake setup() has no config-dict overload "
+            "enable_ssd_prefetch is true, but the installed Mooncake setup() has "
+            "no config-dict overload "
             "to receive it (kvcache-ai/Mooncake#4272). Prefetch will be disabled."
         )
         enabled = False
@@ -200,7 +206,8 @@ def _resolve_ssd_prefetch(
     use_dict_setup = bool(knobs or enabled) and _mooncake_setup_has_config_dict()
     if knobs and not use_dict_setup:
         logger.warning(
-            "SSD prefetch knobs are set, but the installed Mooncake setup() has no config-dict overload "
+            "SSD prefetch knobs are set, but the installed Mooncake setup() has no "
+            "config-dict overload "
             "to receive them (kvcache-ai/Mooncake#4272). The knobs will be ignored."
         )
         knobs = {}
@@ -266,7 +273,8 @@ class MooncakeBackend(Backend):
             "enable_kvpp", False
         ):
             raise ValueError(
-                "Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches"
+                "Mooncake layerwise DCP does not support enable_kvpp layer-sharded "
+                "caches"
             )
         if dcp_size > 1:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
@@ -275,11 +283,13 @@ class MooncakeBackend(Backend):
             if stacked_cp:
                 if dcp_size not in (pcp_size, pcp_size * tp_size):
                     raise ValueError(
-                        f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
+                        "Stacked DCP must span PCP or PCP x TP; got "
+                        f"PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
                     )
                 if not getattr(model_config, "use_mla", False):
                     raise ValueError(
-                        "Mooncake layerwise PCP + DCP requires a model with use_mla=True."
+                        "Mooncake layerwise PCP + DCP requires a model with "
+                        "use_mla=True."
                     )
             else:
                 num_kv_heads = (
@@ -292,9 +302,11 @@ class MooncakeBackend(Backend):
                 put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
                 if put_step < dcp_size:
                     raise ValueError(
-                        "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
+                        "Mooncake layerwise DCP requires put_step >= "
+                        "decode_context_parallel_size; got "
                         f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
-                        f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+                        f"tensor_parallel_size={tp_size}, "
+                        f"decode_context_parallel_size={dcp_size}."
                     )
             if getattr(cache_config, "prefix_match_unit", None) is not None:
                 raise ValueError(
@@ -313,7 +325,8 @@ class MooncakeBackend(Backend):
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
-                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s group_block_sizes=%s",
+                "Mooncake PP namespace=%s rank=%d pp_size=%d config_block_size=%s "
+                "group_block_sizes=%s",
                 namespace,
                 parallel.rank,
                 pp_size,
@@ -458,7 +471,8 @@ class MooncakeBackend(Backend):
                 os.makedirs(rank_path, exist_ok=True)
             except OSError as e:
                 raise RuntimeError(
-                    f"Failed to create per-rank SSD offload directory: {rank_path!r} ({e})"
+                    "Failed to create per-rank SSD offload directory: "
+                    f"{rank_path!r} ({e})"
                 ) from e
             ssd_kwargs["ssd_offload_path"] = rank_path
         # The config-dict overload (needed to forward knobs) cannot share the
@@ -471,7 +485,8 @@ class MooncakeBackend(Backend):
         if ret != 0:
             msg = "Initialize mooncake failed."
             logger.error(
-                "Initialize mooncake failed. ret=%d, metadata_server=%s. Check mooncake config and network.",
+                "Initialize mooncake failed. ret=%d, metadata_server=%s. Check "
+                "mooncake config and network.",
                 ret,
                 self.config.metadata_server,
             )
@@ -589,8 +604,10 @@ class MooncakeBackend(Backend):
         # Closing the client after the SDK reports a timeout cannot protect a
         # pool allocation that the master has already made available for reuse.
         raise ValueError(
-            "HiSparse with Mooncake is disabled because a timed-out PUT can overwrite another pool object "
-            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the host_tcp protocol."
+            "HiSparse with Mooncake is disabled because a timed-out PUT can "
+            "overwrite another pool object "
+            "(kvcache-ai/Mooncake#4491). Set backend=memcache and configure the "
+            "host_tcp protocol."
         )
 
     def register_buffer(self, buffers: list[BufferDescriptor]) -> None:
@@ -633,7 +650,8 @@ class MooncakeBackend(Backend):
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
-                "MooncakeBackend.exists called before store initialization; treating %d keys as missing.",
+                "MooncakeBackend.exists called before store initialization; "
+                "treating %d keys as missing.",
                 len(keys),
             )
             return [0] * len(keys)
@@ -681,7 +699,8 @@ class MooncakeBackend(Backend):
         ]
         if missing_methods:
             raise RuntimeError(
-                "Mooncake layerwise requires a client containing the session/range APIs "
+                "Mooncake layerwise requires a client containing the session/range "
+                "APIs "
                 "from Mooncake PR #2881. Missing methods: " + ", ".join(missing_methods)
             )
 
@@ -778,7 +797,8 @@ class MooncakeBackend(Backend):
             if failed_count:
                 error_codes = sorted(set(failed_codes))
                 logger.error(
-                    "Failed to put %d keys out of %d. error_codes=%s. Check memory and store capacity.",
+                    "Failed to put %d keys out of %d. error_codes=%s. Check memory "
+                    "and store capacity.",
                     failed_count,
                     len(keys),
                     error_codes,
@@ -786,12 +806,14 @@ class MooncakeBackend(Backend):
                 logger.debug("Failed to put key details. keys=%s, result=%s", keys, res)
                 if self._lazy_init:
                     logger.warning(
-                        "First DSV4(compress) request failure is expected. This is normal behavior."
+                        "First DSV4(compress) request failure is expected. This is "
+                        "normal behavior."
                     )
             return [int(value) >= 0 for value in res]
         except Exception as e:
             logger.error(
-                "Failed to put %d keys out of %d. type=%s, error=%s. Check store state and memory.",
+                "Failed to put %d keys out of %d. type=%s, error=%s. Check store "
+                "state and memory.",
                 len(keys),
                 len(keys),
                 type(e).__name__,
@@ -800,7 +822,8 @@ class MooncakeBackend(Backend):
             logger.debug("Failed to put key details. keys=%s", keys)
             if self._lazy_init:
                 logger.warning(
-                    "First DSV4(compress) request failure is expected. This is normal behavior."
+                    "First DSV4(compress) request failure is expected. This is "
+                    "normal behavior."
                 )
             return False
 
@@ -838,7 +861,8 @@ class MooncakeBackend(Backend):
             error_codes = sorted(set(failed_codes))
             if failed_count:
                 logger.error(
-                    "Failed to get %d keys out of %d. error_codes=%s. Check key existence and memory state.",
+                    "Failed to get %d keys out of %d. error_codes=%s. Check key "
+                    "existence and memory state.",
                     failed_count,
                     len(keys),
                     error_codes,
@@ -852,7 +876,8 @@ class MooncakeBackend(Backend):
             return res_list
         except Exception as e:
             logger.error(
-                "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
+                "Failed to get %d keys out of %d. type=%s, error=%s. Check store "
+                "state and network.",
                 len(keys),
                 len(keys),
                 type(e).__name__,
@@ -886,11 +911,13 @@ class MooncakeStoreConfig:
             return
         if not self.ssd_offload_path:
             raise ValueError(
-                "enable_ssd_offload is true but ssd_offload_path is empty. Set ssd_offload_path in mooncake.json."
+                "enable_ssd_offload is true but ssd_offload_path is empty. Set "
+                "ssd_offload_path in mooncake.json."
             )
         if not os.path.isabs(self.ssd_offload_path):
             raise ValueError(
-                f"ssd_offload_path must be an absolute path, got: {self.ssd_offload_path!r}"
+                "ssd_offload_path must be an absolute path, got: "
+                f"{self.ssd_offload_path!r}"
             )
 
     @staticmethod
@@ -1018,7 +1045,9 @@ def _convert_to_bytes(number_str: str, multiplier: int, original_input: str) -> 
     try:
         numeric_value = float(number_str)
     except ValueError as exc:
-        raise ValueError(f"Invalid numeric value '{number_str}' in: '{original_input}'") from exc
+        raise ValueError(
+            f"Invalid numeric value '{number_str}' in: '{original_input}'"
+        ) from exc
     # Calculate byte count
     try:
         byte_count = int(numeric_value * multiplier)

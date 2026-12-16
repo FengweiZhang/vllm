@@ -20,10 +20,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import 
     parse_qos_from_extra_config,
     require_aligned_batch_results,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.layerwise_keys import (
-    LayerwiseKeyBuilder,
-    layerwise_cp_layout_digest,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -34,6 +30,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     infer_group_block_sizes,
 )
 from vllm.logger import logger
+
+from ..backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    layerwise_cp_layout_digest,
+)
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
 _MEMCACHE_DRAM_SIZE = "ock.mmc.local_service.dram.size"
@@ -81,9 +82,12 @@ def read_memcache_local_settings(
 
 def validate_standalone_memcache_worker_config() -> None:
     error = (
-        "AscendStore on A3 requires standalone MemCache. The worker's MemCache DRAM and HBM contributions "
-        "must be zero because the standalone LocalService provides the KV pool capacity. "
-        "Start the standalone LocalService and point the worker's MMC_LOCAL_CONFIG_PATH to its zero-capacity config."
+        "AscendStore on A3 requires standalone MemCache. The worker's MemCache "
+        "DRAM and HBM contributions "
+        "must be zero because the standalone LocalService provides the KV pool "
+        "capacity. "
+        "Start the standalone LocalService and point the worker's "
+        "MMC_LOCAL_CONFIG_PATH to its zero-capacity config."
     )
     try:
         settings = read_memcache_local_settings(
@@ -95,7 +99,8 @@ def validate_standalone_memcache_worker_config() -> None:
     dram_size = settings.get(_MEMCACHE_DRAM_SIZE)
     if dram_size is None:
         raise ValueError(
-            f"{error} Missing required field {_MEMCACHE_DRAM_SIZE}. Set it to 0GB in the worker config."
+            f"{error} Missing required field {_MEMCACHE_DRAM_SIZE}. Set it to 0GB "
+            "in the worker config."
         )
 
     # The SDK defaults to zero HBM and disabled SSD storage.
@@ -149,16 +154,19 @@ def _validate_device_ub_qos() -> None:
         qos = int(qos_str)
     except ValueError as e:
         raise ValueError(
-            f"Invalid MF_DEVICE_UB_QOS value {qos_str!r}: QoS must be an integer in [{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
+            f"Invalid MF_DEVICE_UB_QOS value {qos_str!r}: QoS must be an integer in "
+            f"[{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         ) from e
     if not (QOS_VALUE_MIN <= qos <= QOS_VALUE_MAX):
         raise ValueError(
-            f"Invalid MF_DEVICE_UB_QOS value {qos}: QoS must be an integer in [{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
+            f"Invalid MF_DEVICE_UB_QOS value {qos}: QoS must be an integer in "
+            f"[{QOS_VALUE_MIN}, {QOS_VALUE_MAX}]."
         )
     if qos > QOS_WARNING_THRESHOLD:
         logger.warning(
             "QoS %d in MF_DEVICE_UB_QOS exceeds %d. "
-            "Verify that the transfer backend and switch are configured for this priority.",
+            "Verify that the transfer backend and switch are configured for this "
+            "priority.",
             qos,
             QOS_WARNING_THRESHOLD,
         )
@@ -245,7 +253,8 @@ def _inject_device_ub_qos(extra_config: dict[str, Any] | None) -> None:
     current = os.getenv("MF_DEVICE_UB_QOS")
     if current is not None and current.strip() and current.strip() != str(qos):
         logger.warning(
-            "Overriding MF_DEVICE_UB_QOS=%s with qos=%s from kv_connector_extra_config.",
+            "Overriding MF_DEVICE_UB_QOS=%s with qos=%s from "
+            "kv_connector_extra_config.",
             current.strip(),
             qos,
         )
@@ -382,13 +391,15 @@ class MemcacheBackend(Backend):
             res = store.init(self.device_id, init_bm=self._init_bm)
         except ValueError as e:
             logger.error(
-                "Configuration loading failed. error=%s. Check memcache config and environment.",
+                "Configuration loading failed. error=%s. Check memcache config and "
+                "environment.",
                 e,
             )
             raise
         except Exception as exc:
             logger.error(
-                "Store initialization failed. error=%s. Check memcache setup and dependencies.",
+                "Store initialization failed. error=%s. Check memcache setup and "
+                "dependencies.",
                 exc,
             )
             raise
@@ -522,13 +533,15 @@ class MemcacheBackend(Backend):
                     continue
                 if previous_size is not None:
                     raise RuntimeError(
-                        f"HiSparse MemCache buffer registration failed: already registered with size={previous_size}, "
+                        "HiSparse MemCache buffer registration failed: already "
+                        f"registered with size={previous_size}, "
                         f"requested size={size}."
                     )
                 result = self.store.register_buffer(ptr, size)
                 if result != 0:
                     raise RuntimeError(
-                        f"HiSparse MemCache buffer registration failed: size={size}, result={result}."
+                        "HiSparse MemCache buffer registration failed: "
+                        f"size={size}, result={result}."
                     )
                 registered[ptr] = size
         except Exception:
@@ -537,7 +550,8 @@ class MemcacheBackend(Backend):
                     result = self.store.unregister_buffer(ptr, size)
                     if result != 0:
                         logger.error(
-                            "HiSparse MemCache buffer rollback failed: size=%s, result=%s",
+                            "HiSparse MemCache buffer rollback failed: size=%s, "
+                            "result=%s",
                             size,
                             result,
                         )
@@ -554,7 +568,8 @@ class MemcacheBackend(Backend):
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
-                "MemcacheBackend.exists called before store initialization; treating %d keys as missing.",
+                "MemcacheBackend.exists called before store initialization; "
+                "treating %d keys as missing.",
                 len(keys),
             )
             return [0] * len(keys)
@@ -564,7 +579,8 @@ class MemcacheBackend(Backend):
     def batch_get_key_info(self, keys: list[str]) -> list[Any] | None:
         if self._lazy_init and not self._store_initialized:
             logger.debug(
-                "MemcacheBackend.batch_get_key_info called before store initialization; "
+                "MemcacheBackend.batch_get_key_info called before store "
+                "initialization; "
                 "returning empty list for %d keys.",
                 len(keys),
             )
@@ -597,7 +613,8 @@ class MemcacheBackend(Backend):
             if failed_count:
                 error_codes = sorted(set(failed_codes))
                 logger.error(
-                    "Failed to get %d keys out of %d. error_codes=%s. Check key existence and memory state.",
+                    "Failed to get %d keys out of %d. error_codes=%s. Check key "
+                    "existence and memory state.",
                     failed_count,
                     len(keys),
                     error_codes,
@@ -606,7 +623,8 @@ class MemcacheBackend(Backend):
             return res
         except Exception as e:
             logger.error(
-                "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
+                "Failed to get %d keys out of %d. type=%s, error=%s. Check store "
+                "state and network.",
                 len(keys),
                 len(keys),
                 type(e).__name__,
@@ -622,7 +640,8 @@ class MemcacheBackend(Backend):
         key_infos = self.batch_get_key_info(keys)
         if key_infos is None or len(key_infos) != len(keys):
             logger.error(
-                "Memcache readability query failed: expected=%d key infos, got=%s; treating as cache misses",
+                "Memcache readability query failed: expected=%d key infos, got=%s; "
+                "treating as cache misses",
                 len(keys),
                 len(key_infos) if key_infos is not None else None,
             )
@@ -705,7 +724,8 @@ class MemcacheBackend(Backend):
             if failed_count:
                 error_codes = sorted(set(failed_codes))
                 logger.error(
-                    "Failed to get %d keys out of %d. error_codes=%s. Check key existence and memory state.",
+                    "Failed to get %d keys out of %d. error_codes=%s. Check key "
+                    "existence and memory state.",
                     failed_count,
                     len(key),
                     error_codes,
@@ -714,7 +734,8 @@ class MemcacheBackend(Backend):
             return res
         except Exception as e:
             logger.error(
-                "Failed to get %d keys out of %d. type=%s, error=%s. Check store state and network.",
+                "Failed to get %d keys out of %d. type=%s, error=%s. Check store "
+                "state and network.",
                 len(key),
                 len(key),
                 type(e).__name__,
@@ -733,7 +754,8 @@ class MemcacheBackend(Backend):
     ) -> list[bool] | bool:
         if memory_location is not None and not (len(key) == len(addr) == len(size)):
             logger.error(
-                "Invalid HiSparse MemCache PUT metadata: expected one address and size per key"
+                "Invalid HiSparse MemCache PUT metadata: expected one address and "
+                "size per key"
             )
             return False
         self.ensure_initialized()
@@ -752,7 +774,8 @@ class MemcacheBackend(Backend):
             if failed_count:
                 error_codes = sorted(set(failed_codes))
                 logger.error(
-                    "Failed to put %d keys out of %d. error_codes=%s. Check memory and store capacity.",
+                    "Failed to put %d keys out of %d. error_codes=%s. Check memory "
+                    "and store capacity.",
                     failed_count,
                     len(key),
                     error_codes,
@@ -760,12 +783,14 @@ class MemcacheBackend(Backend):
                 logger.debug("Failed to put key details. keys=%s, result=%s", key, res)
                 if self._lazy_init:
                     logger.warning(
-                        "First DSV4(compress) request failure is expected. This is normal behavior."
+                        "First DSV4(compress) request failure is expected. This is "
+                        "normal behavior."
                     )
             return [int(value) == 0 for value in res]
         except Exception as e:
             logger.error(
-                "Failed to put %d keys out of %d. type=%s, error=%s. Check store state and memory.",
+                "Failed to put %d keys out of %d. type=%s, error=%s. Check store "
+                "state and memory.",
                 len(key),
                 len(key),
                 type(e).__name__,
@@ -774,7 +799,8 @@ class MemcacheBackend(Backend):
             logger.debug("Failed to put key details. keys=%s", key)
             if self._lazy_init:
                 logger.warning(
-                    "First DSV4(compress) request failure is expected. This is normal behavior."
+                    "First DSV4(compress) request failure is expected. This is "
+                    "normal behavior."
                 )
             return False
 
@@ -791,14 +817,16 @@ class MemcacheBackend(Backend):
             res = self.store.put_from(key, addr, size, direction)
             if res != 0:
                 logger.error(
-                    "Failed to put key %s. error_code=%s. Check memory and store capacity.",
+                    "Failed to put key %s. error_code=%s. Check memory and store "
+                    "capacity.",
                     key,
                     res,
                 )
             return res
         except Exception as e:
             logger.error(
-                "Failed to put key %s. type=%s, error=%s. Check store state and memory.",
+                "Failed to put key %s. type=%s, error=%s. Check store state and "
+                "memory.",
                 key,
                 type(e).__name__,
                 e,

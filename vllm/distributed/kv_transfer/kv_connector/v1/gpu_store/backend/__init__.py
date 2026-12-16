@@ -22,19 +22,19 @@ from typing import Any
 backend_map: dict[str, dict[str, str]] = {
     "mooncake": {
         "name": "MooncakeBackend",
-        "path": "vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.mooncake_backend",
+        "path": f"{__name__}.mooncake_backend",
     },
     "memcache": {
         "name": "MemcacheBackend",
-        "path": "vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.memcache_backend",
+        "path": f"{__name__}.memcache_backend",
     },
     "mooncake_memfabric": {
         "name": "MooncakeMemFabricBackend",
-        "path": "vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.mooncake_memfabric",
+        "path": f"{__name__}.mooncake_memfabric",
     },
     "yuanrong": {
         "name": "YuanrongBackend",
-        "path": "vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.yuanrong_backend",
+        "path": f"{__name__}.yuanrong_backend",
     },
 }
 
@@ -45,7 +45,8 @@ def get_backend_class(backend_name: str) -> type[Any] | None:
 
 
 def resolve_backend(extra_config: Mapping[str, Any]) -> tuple[str, type[Any] | None]:
-    """Resolve the configured name and class, preserving strict whitespace validation."""
+    """Resolve the configured name and class, preserving strict whitespace
+    validation."""
     backend_name = str(extra_config.get("backend", "mooncake")).lower()
     return backend_name, _load_backend_class(backend_name)
 

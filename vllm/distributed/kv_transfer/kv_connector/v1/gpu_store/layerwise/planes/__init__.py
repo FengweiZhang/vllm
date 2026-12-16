@@ -15,18 +15,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.planes.base import (
+from ...layerwise.planes.base import (
     LayerwiseDataPlane,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.planes.block_key import (
+from ...layerwise.planes.block_key import (
     BlockKeyDataPlane,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.planes.gva import (
+from ...layerwise.planes.gva import (
     GvaDataPlane,
 )
 
 if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.pool_worker import (
+    from ...layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
 

@@ -59,7 +59,8 @@ def finish_draft_host_mirror_for_save(worker: HiSparseConnectorWorker) -> None:
         or getattr(worker, "host_write_event", None) is None
     ):
         raise RuntimeError(
-            "HiSparse bulk save requires Core's DMA submission flag and Host write event."
+            "HiSparse bulk save requires Core's DMA submission flag and Host write "
+            "event."
         )
 
     # Called by the parent connector during Core's post-draft finalize_step. Core

@@ -23,17 +23,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.metadata i
     get_partial_block_index,
     sliding_window_pages,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.planes.block_key import (
-    selected,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
 )
 
+from ...layerwise.planes.block_key import (
+    selected,
+)
+
 if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.pool_worker import (
+    from ...layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
 

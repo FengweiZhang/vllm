@@ -84,7 +84,10 @@ class DSparkPrefixKeys:
     def make_key(self, block_hash: str, tp_rank: int) -> str:
         if not 0 <= tp_rank < self.tp_size or self.pp_size < 1:
             raise ValueError("Invalid DSpark prefix parallel rank")
-        return f"dspark-prefix-v1@{self.identity}@pp{self.pp_size - 1}@tp{tp_rank}@{block_hash}"
+        return (
+            f"dspark-prefix-v1@{self.identity}"
+            f"@pp{self.pp_size - 1}@tp{tp_rank}@{block_hash}"
+        )
 
     def make_hit_check_keys(self, block_hash: str) -> list[str]:
         return [self.make_key(block_hash, rank) for rank in range(self.tp_size)]
@@ -136,7 +139,8 @@ class DSparkPrefixCache:
     ) -> None:
         if not caches or set(caches) != set(layer_group_ids) or num_blocks <= 0:
             raise ValueError(
-                "DSpark prefix registration requires every loaded draft cache and its group"
+                "DSpark prefix registration requires every loaded draft cache and "
+                "its group"
             )
         pages: list[_Page] = []
         for name in sorted(caches):
@@ -176,7 +180,8 @@ class DSparkPrefixCache:
                     scale > 1 and kernel_stride != kernel_bytes
                 ):
                     raise ValueError(
-                        "Scaled DSpark kernel pages must be adjacent within each logical page"
+                        "Scaled DSpark kernel pages must be adjacent within each "
+                        "logical page"
                     )
                 size, stride = kernel_bytes * scale, kernel_stride * scale
                 pages.append(
@@ -248,7 +253,8 @@ class DSparkPrefixCache:
                     or not 0 <= blocks[index] < self.num_blocks
                 ):
                     raise ValueError(
-                        "DSpark prefix block table does not cover the requested prompt extent"
+                        "DSpark prefix block table does not cover the requested "
+                        "prompt extent"
                     )
                 remote.append(gva + offset)
                 local.append(page.address + blocks[index] * page.stride)

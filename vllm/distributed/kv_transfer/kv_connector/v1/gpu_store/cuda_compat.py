@@ -236,7 +236,8 @@ def get_dspark_aux_layer_ids(vllm_config: VllmConfig) -> tuple[int, ...]:
         or list(layer_ids) != sorted(set(layer_ids))
     ):
         raise ValueError(
-            "DSpark auxiliary IDs must be ordered unique target-layer boundaries within the model."
+            "DSpark auxiliary IDs must be ordered unique target-layer boundaries "
+            "within the model."
         )
     return tuple(layer_ids)
 
@@ -250,7 +251,8 @@ def as_kv_cache_tensors(cache_or_caches: Any) -> tuple[torch.Tensor, ...]:
     ):
         return tuple(cache_or_caches)
     raise TypeError(
-        f"A layer KV cache must be a tensor or a list/tuple of tensors, but got {type(cache_or_caches).__name__}."
+        "A layer KV cache must be a tensor or a list/tuple of tensors, but got "
+        f"{type(cache_or_caches).__name__}."
     )
 
 

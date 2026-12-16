@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Whole-block transfers from registered HiSparse tensors through a Store-owned TENT engine."""
+"""Whole-block transfers from registered HiSparse tensors through a Store-owned TENT
+engine."""
 
 import os
 from typing import Any
@@ -8,15 +9,16 @@ from typing import Any
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import (
     require_aligned_batch_results,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.mooncake_backend import (
-    MooncakeBackend,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
     BufferDescriptor,
     MemoryLocation,
 )
 from vllm.logger import logger
+
+from ..backend.mooncake_backend import (
+    MooncakeBackend,
+)
 
 
 class MooncakeMemFabricBackend(MooncakeBackend):
@@ -61,7 +63,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
                 result = self.store.register_buffer(b.address, b.size_bytes)
                 if result != 0:
                     raise RuntimeError(
-                        f"Registering {b.memory_location.value} with MemFabric failed: {result}"
+                        f"Registering {b.memory_location.value} with MemFabric "
+                        f"failed: {result}"
                     )
                 self._buffers.append(b)
         except Exception:
@@ -82,7 +85,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
                 result = self.store.unregister_buffer(b.address)
                 if result != 0:
                     raise RuntimeError(
-                        f"Unregistering {b.memory_location.value} from MemFabric failed: {result}"
+                        f"Unregistering {b.memory_location.value} from MemFabric "
+                        f"failed: {result}"
                     )
         finally:
             store = self.store
@@ -100,7 +104,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
         *,
         put: bool,
     ) -> list[int]:
-        """Submit one address/size vector per key, using ranges from the caller's registered buffers."""
+        """Submit one address/size vector per key, using ranges from the caller's
+        registered buffers."""
         if not keys:
             return []
         store = self.store
@@ -122,7 +127,8 @@ class MooncakeMemFabricBackend(MooncakeBackend):
             # Raising would let the worker recycle these addresses while DMA may
             # still be pending. The live-serving admission check stays in force.
             logger.exception(
-                "MemFabric transfer completion unknown; terminating the worker before buffer reuse"
+                "MemFabric transfer completion unknown; terminating the worker "
+                "before buffer reuse"
             )
             os._exit(1)
         return values

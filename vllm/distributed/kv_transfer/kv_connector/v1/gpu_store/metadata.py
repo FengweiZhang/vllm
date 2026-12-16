@@ -455,7 +455,8 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, AscendStoreKVConnectorWorkerMetadata), (
-            "aggregate worker metadata must be type of AscendStoreKVConnectorWorkerMetadata"
+            "aggregate worker metadata must be type of "
+            "AscendStoreKVConnectorWorkerMetadata"
         )
 
         merged: dict[int, int] = dict(self.completed_events)

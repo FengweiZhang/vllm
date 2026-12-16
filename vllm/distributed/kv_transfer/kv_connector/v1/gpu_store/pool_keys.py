@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from vllm.v1.core.kv_cache_utils import BlockHash, BlockHashList
 
 if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.metadata import (
+    from .layerwise.metadata import (
         LayerPoolKey,
     )
 
@@ -69,7 +69,7 @@ class PoolKey:
         self, num_layers: int, layer_offset: int = 0
     ) -> list[LayerPoolKey]:
         """Split the key into multiple keys for each layer"""
-        from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.metadata import (
+        from .layerwise.metadata import (
             LayerPoolKey,
         )
 

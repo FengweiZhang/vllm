@@ -15,9 +15,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import 
     Backend,
     require_aligned_batch_results,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.session_tracker import (
-    LayerwiseSessionTracker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
     range_debug_enabled,
 )
@@ -41,6 +38,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.token_database impor
     ChunkedTokenDatabase,
 )
 from vllm.logger import logger
+
+from ..backend.session_tracker import (
+    LayerwiseSessionTracker,
+)
 
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
 
@@ -474,7 +475,8 @@ class LayerBatchBuilder:
                     request_block_ids
                 ):
                     raise RuntimeError(
-                        f"ReqMeta block metadata does not cover partial block {partial_block_index}"
+                        "ReqMeta block metadata does not cover partial block "
+                        f"{partial_block_index}"
                     )
                 if last_block_key is not None and (
                     not is_save or last_block_key not in seen_save_keys
@@ -796,7 +798,8 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(
-                        f"Expected layerwise range metadata, got {type(req_meta).__name__}"
+                        "Expected layerwise range metadata, got "
+                        f"{type(req_meta).__name__}"
                     )
                 req_meta.layer_id = layer_id
                 self._active_put_keys = self._group_put_keys.get(task.group_id)
@@ -1150,9 +1153,10 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             if not self._wait_for_reuse_saves(data):
                 return
 
-            if data.load_gate is not None:
-                if not self._wait_for_event(data.load_gate):
-                    return
+            if (data.load_gate is not None) and (
+                not self._wait_for_event(data.load_gate)
+            ):
+                return
             if self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(layer_id)
             for task in data.transfer_tasks:
@@ -1169,10 +1173,12 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 req_meta = builder.build_addrs(shared, task.layer_idx_in_group)
                 if not isinstance(req_meta, LayerRangeReqMeta):
                     raise TypeError(
-                        f"Expected layerwise range metadata, got {type(req_meta).__name__}"
+                        "Expected layerwise range metadata, got "
+                        f"{type(req_meta).__name__}"
                     )
                 req_meta.layer_id = layer_id
-                # Resident and shared layers can select different requests within one group.
+                # Resident and shared layers can select different requests within one
+                # group.
                 previous = self._group_load_indices.get(task.group_id)
                 self._active_load_indices = (
                     previous[1]
@@ -1279,7 +1285,8 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                     candidate_meta, LayerBatchReqMeta
                 ):
                     raise TypeError(
-                        f"Expected GVA layer metadata, got {type(candidate_meta).__name__}"
+                        "Expected GVA layer metadata, got "
+                        f"{type(candidate_meta).__name__}"
                     )
                 req_meta = candidate_meta
             if req_meta is not None:
@@ -1292,16 +1299,15 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
             logger.debug("Layer load event set: layer %d", layer_id)
             return True
 
-        if load_gate is not None:
-            if not self._wait_for_event(load_gate):
-                return False
+        if load_gate is not None and not self._wait_for_event(load_gate):
+            return False
 
         all_req_ids: set[str] = set()
         last_chunk_req_ids: set[str] = set()
         all_gvas = []
         all_addrs = []
         all_sizes = []
-        for task, req_meta in task_metas:
+        for _task, req_meta in task_metas:
             for req_id, is_last_chunk in zip(req_meta.req_ids, req_meta.is_last_chunks):
                 all_req_ids.add(req_id)
                 if is_last_chunk:

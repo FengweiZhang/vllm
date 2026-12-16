@@ -28,9 +28,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.hisparse.layout import (
     has_hisparse_cache_layout,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.in_flight_save_blocks import (
-    InFlightSaveBlockTracker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.lookup_key import (
     LookupKeyClient,
 )
@@ -62,6 +59,10 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
+
+from .in_flight_save_blocks import (
+    InFlightSaveBlockTracker,
+)
 
 
 def _new_req_prefill_tokens(request: NewRequestData) -> list[int]:
@@ -98,7 +99,7 @@ class BaseKVPoolScheduler(ABC):
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self.shared_groups = None
         if "store_tp_size" in extra_config:
-            from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.lookup_key import (
+            from .lookup_key import (
                 get_shared_groups,
             )
 
@@ -343,10 +344,12 @@ class BaseKVPoolScheduler(ABC):
             if getattr(kv_cache_spec, "mamba_cache_mode", None) != "align":
                 if not vllm_version_is("0.34.0"):
                     raise NotImplementedError(
-                        "AscendStore requires prefix caching for Mamba layers. Start vLLM with --enable-prefix-caching."
+                        "AscendStore requires prefix caching for Mamba layers. "
+                        "Start vLLM with --enable-prefix-caching."
                     )
                 raise NotImplementedError(
-                    "AscendStore hybrid linear-attention support currently requires mamba_cache_mode='align'."
+                    "AscendStore hybrid linear-attention support currently "
+                    "requires mamba_cache_mode='align'."
                 )
             if self.use_hybrid:
                 num_mamba_speculative_blocks_by_group[group_id] = (
@@ -515,7 +518,8 @@ class BaseKVPoolScheduler(ABC):
         if request.request_id not in self.load_specs:
             # No KV tokens from external KV cache, return
             logger.debug(
-                "KV pool update_state_after_alloc req=%s has no load spec; num_external_tokens=%d",
+                "KV pool update_state_after_alloc req=%s has no load spec; "
+                "num_external_tokens=%d",
                 request.request_id,
                 num_external_tokens,
             )
@@ -551,7 +555,8 @@ class BaseKVPoolScheduler(ABC):
         if self.load_async:
             self._async_loading_req_ids.add(request.request_id)
         logger.debug(
-            "KV pool load spec enabled req=%s num_external_tokens=%d vllm_cached=%d kvpool_cached=%d groups=%s",
+            "KV pool load spec enabled req=%s num_external_tokens=%d "
+            "vllm_cached=%d kvpool_cached=%d groups=%s",
             request.request_id,
             num_external_tokens,
             self.load_specs[request.request_id].vllm_cached_tokens,
@@ -630,7 +635,8 @@ class BaseKVPoolScheduler(ABC):
         request_tuple = self._unfinished_requests.get(request.req_id)
         if request_tuple is None:
             raise ValueError(
-                f"Request {request.req_id} is not in _unfinished_requests, but it is scheduled as a new request"
+                f"Request {request.req_id} is not in _unfinished_requests, but it "
+                "is scheduled as a new request"
             )
         request_real = request_tuple[0]
         block_ids_by_group = normalize_block_ids_by_group(request.block_ids)
@@ -679,7 +685,8 @@ class BaseKVPoolScheduler(ABC):
         request_tuple = self._unfinished_requests.get(req_id)
         if request_tuple is None:
             raise ValueError(
-                f"Request {req_id} is not in _unfinished_requests, but it is scheduled as a preempted cached request"
+                f"Request {req_id} is not in _unfinished_requests, but it is "
+                "scheduled as a preempted cached request"
             )
         request_real = request_tuple[0]
         num_tokens_to_compute = (
@@ -731,7 +738,8 @@ class BaseKVPoolScheduler(ABC):
         request_tracker = self._request_trackers.get(req_id)
         if request_tracker is None:
             raise ValueError(
-                f"Request {req_id} is not in _request_trackers, but it is scheduled to be cached"
+                f"Request {req_id} is not in _request_trackers, but it is scheduled "
+                "to be cached"
             )
         prefill_end_tokens = (
             request_tracker.prefill_end_tokens or request_tracker.num_prompt_tokens or 0
@@ -753,7 +761,8 @@ class BaseKVPoolScheduler(ABC):
             request_tracker.token_len = target_token_len
         else:
             raise ValueError(
-                f"Request {req_id} is not in _unfinished_requests, but it is scheduled to be cached"
+                f"Request {req_id} is not in _unfinished_requests, but it is "
+                "scheduled to be cached"
             )
         if new_block_ids is not None:
             request_tracker.update(new_block_ids, request.num_computed_tokens)
@@ -973,7 +982,8 @@ class BaseKVPoolScheduler(ABC):
         offloads: dict[str, list[tuple[int, int, int]]],
         meta: AscendConnectorMetadata,
     ) -> None:
-        """Attach Core's exact checkpoint sources, creating boundary-only jobs as needed."""
+        """Attach Core's exact checkpoint sources, creating boundary-only jobs as
+        needed."""
         coord = self.cache_coordinator
         assert coord is not None
         save_metas = {req.req_id: req for req in meta.requests if req.can_save}
@@ -1043,7 +1053,8 @@ class BaseKVPoolScheduler(ABC):
         request: "Request",
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Release request ownership; bulk save events hold their own block references."""
+        """Release request ownership; bulk save events hold their own block
+        references."""
         return False, None
 
     def request_finished_all_groups(
@@ -1073,7 +1084,8 @@ class BaseKVPoolScheduler(ABC):
             blocks_still_referenced = used != 1
         if stale_ids and blocks_still_referenced:
             logger.error(
-                "AscendStore reset_store refused; blocks still referenced loading_req_ids=%s",
+                "AscendStore reset_store refused; blocks still referenced "
+                "loading_req_ids=%s",
                 self._async_loading_req_ids,
             )
             return False
@@ -1145,7 +1157,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         tracker = self._in_flight_save_blocks
         if tracker.has_tracked_blocks():
             logger.error(
-                "AscendStore reset_store refused; in-flight saves still track sending_events=%s sending_blocks=%s",
+                "AscendStore reset_store refused; in-flight saves still track "
+                "sending_events=%s sending_blocks=%s",
                 list(tracker.sending_events),
                 list(tracker.sending_blocks),
             )
@@ -1158,9 +1171,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             req_meta.can_save
             and req_meta.event_id is None
             and self.cache_coordinator is not None
-        ):
-            if tail := self._partial_tail_non_mamba_puts(req_meta):
-                req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
+        ) and (tail := self._partial_tail_non_mamba_puts(req_meta)):
+            req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
         self._in_flight_save_blocks.retain(
             req_meta,
             self._block_pool,

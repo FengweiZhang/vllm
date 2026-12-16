@@ -105,7 +105,8 @@ class LayerwiseCacheConfig:
         *,
         stage_layers: Collection[int] | None = None,
     ) -> LayerwiseCacheConfig:
-        """Parse model-global layer indices and project them onto the stage, if supplied."""
+        """Parse model-global layer indices and project them onto the stage, if
+        supplied."""
         stage_num_layers = num_layers if stage_layers is None else len(stage_layers)
         shared_buffers_value = (
             extra_config.get(_NUM_SHARED_BUFFERS) if extra_config else None

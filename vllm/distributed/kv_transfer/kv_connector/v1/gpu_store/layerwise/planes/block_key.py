@@ -24,9 +24,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
     get_group_layer_layouts,
     supports_bounded_replay,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.planes.base import (
-    LayerwiseDataPlane,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     ReqMeta,
     block_hash_to_str,
@@ -34,8 +31,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
 )
 from vllm.logger import logger
 
+from ...layerwise.planes.base import (
+    LayerwiseDataPlane,
+)
+
 if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.pool_worker import (
+    from ...layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
 
@@ -52,7 +53,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         self._retain_running_prefix = self._can_retain_running_prefix(worker)
         if self._retain_running_prefix:
             logger.info(
-                "Mooncake layerwise keeps the full-attention prefix resident across prefill chunks"
+                "Mooncake layerwise keeps the full-attention prefix resident "
+                "across prefill chunks"
             )
 
     @staticmethod
@@ -433,7 +435,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     missing = worker._filter_pool_existing_keys(new)
                     if len(missing) != len(new):
                         logger.debug(
-                            "Mooncake hybrid: req=%s group=%d skipping %d/%d blocks already pooled",
+                            "Mooncake hybrid: req=%s group=%d skipping %d/%d "
+                            "blocks already pooled",
                             request.req_id,
                             group,
                             len(new) - len(missing),
@@ -461,7 +464,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                         # acting: this used to be dropped in silence, which is how a
                         # permanently unhittable pool went unnoticed.
                         logger.warning(
-                            "Mooncake hybrid put_start rejected %d/%d keys for group %d (codes=%s); "
+                            "Mooncake hybrid put_start rejected %d/%d keys for "
+                            "group %d (codes=%s); "
                             "those blocks stay unsaved this step.",
                             len(rejected),
                             len(new),

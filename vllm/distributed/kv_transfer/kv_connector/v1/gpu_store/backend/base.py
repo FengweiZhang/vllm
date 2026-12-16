@@ -49,7 +49,8 @@ def parse_qos_from_extra_config(extra_config: dict[str, Any] | None) -> int | No
 def query_block_hits(
     backend: Backend, keys_by_block: list[list[str]], max_transfer_blocks: int = 0
 ) -> list[bool]:
-    """Query a cache group's physical keys in batches, then require every shard of each block."""
+    """Query a cache group's physical keys in batches, then require every shard of each
+    block."""
     all_keys = [key for block_keys in keys_by_block for key in block_keys]
     if not all_keys:
         return []
@@ -181,11 +182,13 @@ class Backend(ABC):
         pass
 
     def unregister_kv_caches(self) -> None:
-        """Release backend-owned KV registrations before the device memory is unmapped."""
+        """Release backend-owned KV registrations before the device memory is
+        unmapped."""
         return None
 
     def restore_kv_caches(self) -> None:
-        """Restore backend-owned KV registrations after the device memory is remapped."""
+        """Restore backend-owned KV registrations after the device memory is
+        remapped."""
         return None
 
     @abstractmethod

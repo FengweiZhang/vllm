@@ -17,9 +17,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.metadata i
     MEMCACHE_SSD_HIT_GVA,
     get_partial_block_index,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.planes.base import (
-    LayerwiseDataPlane,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     ReqMeta,
     block_hash_to_str,
@@ -28,8 +25,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
 
+from ...layerwise.planes.base import (
+    LayerwiseDataPlane,
+)
+
 if TYPE_CHECKING:
-    from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.pool_worker import (
+    from ...layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
 
@@ -322,7 +323,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                         return False
                     if any(gva <= 0 for gva in transfer_gvas):
                         logger.error(
-                            "alloc_gvas FAIL: req=%s group=%d alloc_size=%d alloc_keys=%d gvas_sample=%s fail_count=%d",
+                            "alloc_gvas FAIL: req=%s group=%d alloc_size=%d "
+                            "alloc_keys=%d gvas_sample=%s fail_count=%d",
                             request.req_id,
                             group_id,
                             alloc_size,
@@ -362,7 +364,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                         all_group_save_keys.append(partial_key)
                     elif partial_gva <= 0:
                         logger.error(
-                            "alloc_gvas: partial allocation failed req=%s group=%d block=%d gva=%d",
+                            "alloc_gvas: partial allocation failed req=%s group=%d "
+                            "block=%d gva=%d",
                             request.req_id,
                             group_id,
                             partial_block_index,
@@ -388,7 +391,8 @@ class GvaDataPlane(LayerwiseDataPlane):
                     alloc_size,
                 )
 
-                # Pad block_gvas to match block_ids length (fill 0 for non-transferred blocks)
+                # Pad block_gvas to match block_ids length (fill 0 for non-transferred
+                # blocks)
                 full_gvas = [0] * len(block_ids_by_group)
                 for blk_idx, gva in zip(transfer_blocks, block_gvas):
                     if blk_idx < len(full_gvas):
@@ -467,7 +471,8 @@ class GvaDataPlane(LayerwiseDataPlane):
             now = time.time()
             if now >= scheduler_lease.copy_deadline:
                 logger.warning(
-                    "Scheduler KV read lease reached its estimated expiry %.3f s ago. Continuing the read.",
+                    "Scheduler KV read lease reached its estimated expiry %.3f s "
+                    "ago. Continuing the read.",
                     now - scheduler_lease.copy_deadline,
                 )
             for key in public_keys:

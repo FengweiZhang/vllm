@@ -11,9 +11,6 @@ from copy import copy
 from typing import Any
 
 from vllm.config.utils import hash_config
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.layerwise_keys import (
-    layerwise_cp_layout_digest,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
     KVPPConfig,
     SlidingWindowSpec,
@@ -22,6 +19,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
     is_prefix_cacheable,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
+
+from ..backend.layerwise_keys import (
+    layerwise_cp_layout_digest,
+)
 
 
 def make_block_key(
@@ -34,7 +35,10 @@ def make_block_key(
 ) -> str:
     """One object per stage-local layer stack; retain the PP=1 protocol."""
     if namespace:
-        return f"{model_name}@{namespace}@pp_rank:{pp_rank}@{block_hash_or_tail}@{head_or_tp_rank}"
+        return (
+            f"{model_name}@{namespace}"
+            f"@pp_rank:{pp_rank}@{block_hash_or_tail}@{head_or_tp_rank}"
+        )
     if pp_rank:
         raise ValueError("Mooncake PP keys require a layout namespace")
     return f"{model_name}@{block_hash_or_tail}@{head_or_tp_rank}"
@@ -136,8 +140,10 @@ def validate_pp_groups(kv_cache_config: Any, parallel_config: Any) -> None:
     ]
     if empty:
         raise ValueError(
-            f"Mooncake layerwise PP requires each stage to own layers in every KV cache group; empty groups: {empty}. "
-            "Use a partition covering all groups, or disable layerwise pooling. Draft-only groups are not supported."
+            "Mooncake layerwise PP requires each stage to own layers in every KV "
+            f"cache group; empty groups: {empty}. "
+            "Use a partition covering all groups, or disable layerwise pooling. "
+            "Draft-only groups are not supported."
         )
 
 
@@ -159,18 +165,21 @@ def validate_dcp_groups(kv_cache_config: Any) -> None:
         for sub_spec in specs:
             if isinstance(sub_spec, SlidingWindowSpec):
                 raise ValueError(
-                    "Mooncake layerwise DCP does not support sliding-window cache groups."
+                    "Mooncake layerwise DCP does not support sliding-window cache "
+                    "groups."
                 )
             if (
                 isinstance(sub_spec, MambaSpec)
                 and getattr(sub_spec, "mamba_cache_mode", None) == "align"
             ):
                 raise ValueError(
-                    "Mooncake layerwise DCP does not support recurrent/align-state cache groups."
+                    "Mooncake layerwise DCP does not support recurrent/align-state "
+                    "cache groups."
                 )
             if not getattr(sub_spec, "dcp_sharded", False):
                 raise ValueError(
-                    "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
+                    "Mooncake layerwise DCP requires every cache group to be "
+                    "DCP-sharded; "
                     f"found {type(sub_spec).__name__}."
                 )
         if not is_prefix_cacheable(spec):
@@ -187,8 +196,10 @@ def validate_dcp_groups(kv_cache_config: Any) -> None:
     smallest_block_size = min(group_block_sizes)
     if any(size % smallest_block_size for size in group_block_sizes):
         raise ValueError(
-            "Mooncake layerwise DCP requires every cacheable block size to be a multiple "
-            f"of the smallest block size ({smallest_block_size}); got {sorted(set(group_block_sizes))}."
+            "Mooncake layerwise DCP requires every cacheable block size to be a "
+            "multiple "
+            f"of the smallest block size ({smallest_block_size}); got "
+            f"{sorted(set(group_block_sizes))}."
         )
 
 
@@ -254,4 +265,7 @@ def hybrid_block_key(
     pp_rank: int | None = None,
 ) -> str:
     stage = "" if pp_rank is None else f"@pp_rank:{pp_rank}"
-    return f"{model}@mooncake_hybrid_v1:{layout}{stage}@group:{group}@block:{block_size}@{block_hash}@{head}"
+    return (
+        f"{model}@mooncake_hybrid_v1:{layout}{stage}"
+        f"@group:{group}@block:{block_size}@{block_hash}@{head}"
+    )

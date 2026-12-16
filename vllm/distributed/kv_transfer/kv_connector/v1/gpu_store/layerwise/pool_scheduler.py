@@ -18,9 +18,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.dspark_prefix_cache import (
     DSparkPrefixKeys,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.layerwise_cache_layout import (
-    get_layerwise_reuse_backing_bytes,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
@@ -49,6 +46,10 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
+
+from ..layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+)
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -118,7 +119,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         self._read_lease_ids = count()
         self._read_lease_worker_count = parallel_config.world_size
-        # event_id -> (leased keys, remaining worker completions, local expiry on the monotonic clock).
+        # event_id -> (leased keys, remaining worker completions, local expiry on the
+        # monotonic clock).
         self._scheduler_read_leases: dict[int, tuple[list[str], int, float]] = {}
         if extra_config.get("use_scheduler_lookup") is True:
             logger.info(
@@ -135,7 +137,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             and len(cacheable_block_sizes) != len(self.original_block_size)
         ):
             raise ValueError(
-                "AscendStore private KV state requires Mooncake block-key or non-layerwise transfer"
+                "AscendStore private KV state requires Mooncake block-key or "
+                "non-layerwise transfer"
             )
 
     def _scheduler_read_keys(self, metadata: AscendConnectorMetadata) -> list[str]:
@@ -204,7 +207,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if prepare_start_monotonic >= cleanup_deadline:
                 self._scheduler_read_leases.pop(event_id)
                 logger.warning(
-                    "Skipped scheduler lease release for event %d (%d keys) at its cleanup deadline "
+                    "Skipped scheduler lease release for event %d (%d keys) at its "
+                    "cleanup deadline "
                     "with %d worker completions outstanding.",
                     event_id,
                     len(leased_keys),
@@ -300,7 +304,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                     self._release_scheduler_read_keys(leased_keys)
                 else:
                     logger.warning(
-                        "Skipped scheduler lease release for event %d (%d keys) because its final worker "
+                        "Skipped scheduler lease release for event %d (%d keys) "
+                        "because its final worker "
                         "completion arrived after the cleanup deadline.",
                         event_id,
                         len(leased_keys),
@@ -431,7 +436,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             self.num_mamba_speculative_blocks_by_group
             or len(self.cacheable_group_ids) != len(self.original_block_size)
         ):
-            # Resolve a saved checkpoint at the replayable endpoint before looking up the prefix.
+            # Resolve a saved checkpoint at the replayable endpoint before looking up
+            # the prefix.
             token_len = min(
                 token_len,
                 self._floor_to_cache_transfer_granularity(request.num_tokens - 1),
@@ -676,11 +682,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             return []
 
         if getattr(self, "use_scheduler_lookup", False):
-            # Probe committed keys here and resolve the leased addresses once when building the step.
+            # Probe committed keys here and resolve the leased addresses once when
+            # building the step.
             existence_statuses = self.store_scheduler.exists(all_keys)
             if existence_statuses is None or len(existence_statuses) != len(all_keys):
                 logger.warning(
-                    "MemCache existence probe failed for %d keys; treating them as misses",
+                    "MemCache existence probe failed for %d keys; treating them as "
+                    "misses",
                     len(all_keys),
                 )
                 return [False] * len(keys_by_block)

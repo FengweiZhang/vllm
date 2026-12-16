@@ -75,7 +75,8 @@ class InFlightSaveBlockTracker:
             del self.sending_events[event_id]
             if block_ids:
                 logger.debug("event %s free blocks: %s", event_id, block_ids)
-                # Release the tail first so a shared prefix reaches the eviction queue last.
+                # Release the tail first so a shared prefix reaches the eviction queue
+                # last.
                 block_pool.free_blocks(
                     [block_pool.blocks[block_id] for block_id in reversed(block_ids)]
                 )

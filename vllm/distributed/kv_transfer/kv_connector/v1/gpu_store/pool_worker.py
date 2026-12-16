@@ -62,13 +62,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.kv_transfer import (
     KVTransferThread,
     record_failed_blocks,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.kv_transfer import (
-    KVCacheStoreLayerSendingThread,
-    _circular_shift,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.layerwise_cache_layout import (
-    get_physical_layer_index,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -97,6 +90,14 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
+
+from .layerwise.kv_transfer import (
+    KVCacheStoreLayerSendingThread,
+    _circular_shift,
+)
+from .layerwise.layerwise_cache_layout import (
+    get_physical_layer_index,
+)
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -162,7 +163,7 @@ class BaseKVPoolWorker(ABC):
         self._kv_stats_lock = threading.Lock()
         self.shared_pool = None
         if "store_tp_size" in extra_config:
-            from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.shared_transfer import (
+            from .shared_transfer import (
                 SharedPoolTransfer,
             )
 
@@ -228,7 +229,8 @@ class BaseKVPoolWorker(ABC):
             self.total_layers = None
         except Exception as e:
             logger.warning(
-                "Failed to get PP layer indices (pp_size=%d), falling back to local layer addressing: %s",
+                "Failed to get PP layer indices (pp_size=%d), falling back to "
+                "local layer addressing: %s",
                 self.pp_size,
                 e,
             )
@@ -301,7 +303,8 @@ class BaseKVPoolWorker(ABC):
         )
 
         logger.info(
-            "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
+            "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, "
+            "hash_block_size: %s, lcm_block_size: %s",
             self.use_hybrid,
             self.use_mamba,
             self.num_kv_cache_groups,
@@ -349,7 +352,8 @@ class BaseKVPoolWorker(ABC):
             self.head_or_tp_rank = self.tp_rank
             self.put_step = 1
         if self.use_kvpp:
-            # Every owner saves all blocks of its layer shard, including its MTP replica.
+            # Every owner saves all blocks of its layer shard, including its MTP
+            # replica.
             self.head_or_tp_rank = self.kvpp_rank
             self.put_step = 1
         self.my_key_index = (
@@ -375,13 +379,15 @@ class BaseKVPoolWorker(ABC):
         if self.tp_mismatch:
             if self.use_sparse:
                 raise ValueError(
-                    f"TP mismatch (local_tp={self.tp_size}, peer_tp={self.peer_tp_size}) "
+                    f"TP mismatch (local_tp={self.tp_size}, "
+                    f"peer_tp={self.peer_tp_size}) "
                     "is not supported with sparse KV layouts (use_sparse=True). "
                     "Strided I/O requires uniform block_len across all cache entries."
                 )
             if self.use_hybrid and not self.use_layerwise:
                 raise NotImplementedError(
-                    f"TP mismatch (local_tp={self.tp_size}, peer_tp={self.peer_tp_size}) "
+                    f"TP mismatch (local_tp={self.tp_size}, "
+                    f"peer_tp={self.peer_tp_size}) "
                     "is not yet supported with hybrid KV cache layouts (e.g. DSV4). "
                     "The strided I/O path assumes a single dense KV group."
                 )
@@ -459,7 +465,8 @@ class BaseKVPoolWorker(ABC):
         )
         self.metadata: list[KeyMetadata] = []
         for group_id in range(self.num_kv_cache_groups):
-            # the mamba kv_heads is not same with the full attention, can't share the cache data
+            # the mamba kv_heads is not same with the full attention, can't share the
+            # cache data
             group_tp_rank = (
                 self.tp_rank
                 if self.group_uses_align_state[group_id]
@@ -612,6 +619,18 @@ class BaseKVPoolWorker(ABC):
     @staticmethod
     def _as_cache_tuple(cache_or_caches) -> tuple[torch.Tensor, ...]:
         if isinstance(cache_or_caches, torch.Tensor):
+            # vLLM exposes logical [B,H,N,C] views. LHBNC and BHLNC have
+            # gaps between heads of the same page. Treat each head as an
+            # independent component so a transfer never crosses those gaps.
+            cache = cache_or_caches
+            if (
+                cache.ndim == 4
+                and cache.numel()
+                and cache.size(1) > 1
+                and cache.stride(1) > cache.size(2) * cache.size(3)
+                and cache[0, 0].is_contiguous()
+            ):
+                return cache.unbind(1)
             cache_or_caches = (cache_or_caches,)
         # NoPE MLA exposes an empty RoPE view whose data_ptr() is zero.
         return tuple(cache for cache in cache_or_caches if cache.numel())
@@ -623,7 +642,8 @@ class BaseKVPoolWorker(ABC):
         if num_blocks is None:
             num_blocks = self.num_blocks
         assert tensor_num_blocks % num_blocks == 0, (
-            "The external block size must be an integer multiple of the kernel block size."
+            "The external block size must be an integer multiple of the kernel "
+            "block size."
         )
         block_size_scale = tensor_num_blocks // num_blocks
         block_len = cache[0].numel() * cache.element_size() * block_size_scale
@@ -661,7 +681,8 @@ class BaseKVPoolWorker(ABC):
             return [(cache.data_ptr(), block_len, block_stride)]
         if not cache[0].is_contiguous():
             raise ValueError(
-                "Segmented KV pool transfer requires contiguous data inside each physical block."
+                "Segmented KV pool transfer requires contiguous data inside each "
+                "physical block."
             )
         return [
             (cache.data_ptr() + index * physical_stride, physical_bytes, block_stride)
@@ -829,7 +850,8 @@ class BaseKVPoolWorker(ABC):
                         group_block_strides.append(block_stride)
                 if combined is not None:
                     logger.info(
-                        "KVPool coalesced bulk cache layer=%s group=%d descriptors=%d->%d",
+                        "KVPool coalesced bulk cache layer=%s group=%d "
+                        "descriptors=%d->%d",
                         layer_name,
                         group_id,
                         2 * (caches[0].shape[0] // (num_blocks or self.num_blocks)),
@@ -884,7 +906,8 @@ class BaseKVPoolWorker(ABC):
             registered_regions[storage] = (max(storage, aligned), end)
 
     def _recoverssm_store_caches(self, kv_caches):
-        """Export the model's copyable state prefix, leaving verification records local."""
+        """Export the model's copyable state prefix, leaving verification records
+        local."""
         if self.kv_cache_config is None:
             raise ValueError("RecoverSSM pooling requires KV cache specs")
         result = dict(kv_caches)
@@ -913,7 +936,8 @@ class BaseKVPoolWorker(ABC):
                 num_states = len(copy_funcs[spec.mamba_type])
                 if len(caches) < num_states:
                     raise ValueError(
-                        f"RecoverSSM pooling layer {name!r} requires at least {num_states} persistent state tensors, "
+                        f"RecoverSSM pooling layer {name!r} requires at least "
+                        f"{num_states} persistent state tensors, "
                         f"got {len(caches)}"
                     )
                 result[name] = caches[:num_states]
@@ -1053,7 +1077,8 @@ class BaseKVPoolWorker(ABC):
         ):
             self.num_layers = new_num_layers
             logger.info(
-                "KVPoolWorker: updated num_layers %d -> %d (includes MTP/spec-decode draft layers).",
+                "KVPoolWorker: updated num_layers %d -> %d (includes "
+                "MTP/spec-decode draft layers).",
                 original_num_layers,
                 self.num_layers,
             )
@@ -1074,7 +1099,8 @@ class BaseKVPoolWorker(ABC):
             first_cache = self._as_cache_tuple(next(iter(kv_caches.values())))[0]
             self.elem_size = first_cache.element_size()
             self.head_dim = first_cache.shape[-1]
-            # block_len[0] = block_size * num_kv_head_per_local_rank * head_dim * elem_size
+            # block_len[0] = block_size * num_kv_head_per_local_rank * head_dim *
+            # elem_size
             self.per_token_bytes = self.group_block_len[0][0] // self.block_size
             self.sub_size_bytes = (
                 self.effective_heads_per_rank * self.head_dim * self.elem_size
@@ -1085,7 +1111,8 @@ class BaseKVPoolWorker(ABC):
                 self.sub_size_bytes,
             )
 
-        # Host/device memory location and alignment are registration metadata shared by all backends.
+        # Host/device memory location and alignment are registration metadata shared by
+        # all backends.
         buffers = (
             self._transfer_layout.buffer_descriptors(registered_regions)
             if self._transfer_layout is not None
@@ -1223,7 +1250,8 @@ class BaseKVPoolWorker(ABC):
                 self._failed_requests.update(failed)
 
         logger.debug(
-            "Number of completed KV cache send requests: %d, receive requests: %d, tp_rank:%d",
+            "Number of completed KV cache send requests: %d, receive requests: %d, "
+            "tp_rank:%d",
             len(done_sending),
             len(done_recving),
             self.tp_rank,
@@ -1243,7 +1271,8 @@ class BaseKVPoolWorker(ABC):
         """
         if self.shared_pool is not None:
             raise RuntimeError(
-                "Shared pool reset requires a new cache_prefix; global deletion is not allowed"
+                "Shared pool reset requires a new cache_prefix; global deletion is "
+                "not allowed"
             )
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
@@ -1319,7 +1348,8 @@ class BaseKVPoolWorker(ABC):
                 hits.append(hit_end)
         except Exception as e:
             logger.error(
-                "Remote connection failed in get_common_prefix_length. type=%s, error=%s. "
+                "Remote connection failed in get_common_prefix_length. type=%s, "
+                "error=%s. "
                 "Check network and remote store.",
                 type(e).__name__,
                 e,
@@ -1550,7 +1580,8 @@ class BaseKVPoolWorker(ABC):
             ]
 
             logger.debug(
-                "KV pool coordinator lookup group=%d token_len=%d keys=%d exists_chunks=%d sample_keys=%s",
+                "KV pool coordinator lookup group=%d token_len=%d keys=%d "
+                "exists_chunks=%d sample_keys=%s",
                 group_id,
                 token_len,
                 len(keys),
@@ -1627,7 +1658,8 @@ class BaseKVPoolWorker(ABC):
                     for i in range(num_ranks)
                 ]
                 logger.debug(
-                    "KV pool lookup request token_len=%d group=%d keys=%d multi_tp_keys=%d "
+                    "KV pool lookup request token_len=%d group=%d keys=%d "
+                    "multi_tp_keys=%d "
                     "exists_count=%d/%d exists_sample=%s sample_keys=%s",
                     token_len,
                     group_id,
@@ -1670,7 +1702,8 @@ class BaseKVPoolWorker(ABC):
                 )
         except Exception as e:
             logger.error(
-                "Remote connection failed in lookup. type=%s, error=%s. Check network and remote store.",
+                "Remote connection failed in lookup. type=%s, error=%s. Check "
+                "network and remote store.",
                 type(e).__name__,
                 e,
             )
@@ -1686,7 +1719,8 @@ class BaseKVPoolWorker(ABC):
 
     @staticmethod
     def _max_intersection_hit_position(hits: list[list[int]]) -> int:
-        """For all attention groups, treat the position of the maximum common hit as the final hit position"""
+        """For all attention groups, treat the position of the maximum common hit as
+        the final hit position"""
         if not hits:
             return 0
         common_elements = set(hits[0]).intersection(*hits[1:])
@@ -1714,16 +1748,18 @@ class BaseKVPoolWorker(ABC):
         max_hit_position: int,
         cache_transfer_granularity: int,
     ) -> list[int]:
-        """For mamba attn, there will be some uncached null blocks, we just collect all hit positions,
+        """For mamba attn, there will be some uncached null blocks, we just collect all
+        hit positions,
         and use the last position as final hit position
         """
         hits: list[int] = []
         for i in range(num_blocks):
             if ends[i] > max_hit_position:
                 break
-            if all(row[i] == 1 for row in arr):
-                if ends[i] % cache_transfer_granularity == 0:
-                    hits.append(ends[i])
+            if (all(row[i] == 1 for row in arr)) and (
+                ends[i] % cache_transfer_granularity == 0
+            ):
+                hits.append(ends[i])
         return hits
 
     @staticmethod
@@ -1759,9 +1795,10 @@ class BaseKVPoolWorker(ABC):
             events = self.shared_pool.completed_events
             self.shared_pool.completed_events = {}
             return AscendStoreKVConnectorWorkerMetadata(events) if events else None
-        if isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
+        if (isinstance(self.kv_send_thread, KVCacheStoreSendingThread)) and (
+            ce := self.kv_send_thread.get_completed_events()
+        ):
+            return AscendStoreKVConnectorWorkerMetadata(ce)
         return None
 
 
@@ -1989,7 +2026,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                 block_id_list, self.tp_rank % len(block_id_list)
             )
             logger.debug(
-                "KV pool worker calls backend get request=%s token_len=%d groups=%s keys=%d sample_keys=%s",
+                "KV pool worker calls backend get request=%s token_len=%d "
+                "groups=%s keys=%d sample_keys=%s",
                 request.req_id,
                 token_len,
                 load_group_ids,
@@ -2040,7 +2078,8 @@ class KVPoolWorker(BaseKVPoolWorker):
                         missing_block_ids,
                     )
             logger.debug(
-                "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
+                "KV pool worker backend get returned request=%s token_len=%d "
+                "groups=%s keys=%d",
                 request.req_id,
                 token_len,
                 load_group_ids,
@@ -2052,7 +2091,8 @@ class KVPoolWorker(BaseKVPoolWorker):
         send_thread = self.kv_send_thread
         if not isinstance(send_thread, KVCacheStoreSendingThread):
             raise TypeError(
-                f"Non-layerwise KV save requires KVCacheStoreSendingThread, but got {type(send_thread).__name__}"
+                "Non-layerwise KV save requires KVCacheStoreSendingThread, but got "
+                f"{type(send_thread).__name__}"
             )
         requests = [
             request for request in connector_metadata.requests if request.can_save
@@ -2098,11 +2138,13 @@ class KVPoolWorker(BaseKVPoolWorker):
         if queue.unfinished_tasks:
             if send_thread.is_alive():
                 raise RuntimeError(
-                    f"{send_thread.name} still blocked with {queue.unfinished_tasks} unfinished saves "
+                    f"{send_thread.name} still blocked with "
+                    f"{queue.unfinished_tasks} unfinished saves "
                     f"after {timeout:g}s; leaving memory registrations intact"
                 )
             raise RuntimeError(
-                f"{send_thread.name} exited with {queue.unfinished_tasks} unfinished saves"
+                f"{send_thread.name} exited with {queue.unfinished_tasks} "
+                "unfinished saves"
             )
         if send_thread._fatal_error is not None:
             logger.error(
@@ -2112,7 +2154,8 @@ class KVPoolWorker(BaseKVPoolWorker):
             )
 
     def _make_sub_key_str(self, base_key: str, effective_rank: int) -> str:
-        """Rewrite ``@head_or_tp_rank:<local>`` in serialized ``base_key`` to ``<effective_rank>``.
+        """Rewrite ``@head_or_tp_rank:<local>`` in serialized ``base_key`` to
+        ``<effective_rank>``.
 
         Under TP mismatch, both sides address the pool at the effective_tp_size
         namespace rather than the local TP rank.
@@ -2157,7 +2200,8 @@ class KVPoolWorker(BaseKVPoolWorker):
         shard_size: int | None = None,
         save_start_token: int = 0,
     ) -> tuple[list[str], list[list[int]], list[list[int]], list[int]]:
-        """Walk chunks x sub-keys; emit (keys, addrs, sizes, block_ids) for backend put/get.
+        """Walk chunks x sub-keys; emit (keys, addrs, sizes, block_ids) for backend
+        put/get.
 
         Each key represents one (chunk, sub_idx) pair. Its addrs/sizes cover all
         layer-entries x all tokens in the chunk, addressed at the head-slice
@@ -2300,7 +2344,8 @@ class KVPoolWorker(BaseKVPoolWorker):
         exists_states = send_thread.lookup(keys)
         if len(exists_states) != len(keys):
             logger.error(
-                "Invalid TP-mismatch lookup result count for request %s: expected=%d actual=%d",
+                "Invalid TP-mismatch lookup result count for request %s: "
+                "expected=%d actual=%d",
                 req_id,
                 len(keys),
                 len(exists_states),

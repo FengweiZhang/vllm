@@ -30,11 +30,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
     is_circular_kv_cache_spec,
     requires_padded_page_layout,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.kv_transfer import (
-    KVCacheStoreLayerRecvingThread,
-    KVCacheStoreLayerSendingThread,
-    submit_layer_load_window,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.metadata import (
     StoreLayerLoadTask,
     StoreLayerTask,
@@ -60,6 +55,12 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+)
+
+from .layerwise.kv_transfer import (
+    KVCacheStoreLayerRecvingThread,
+    KVCacheStoreLayerSendingThread,
+    submit_layer_load_window,
 )
 
 
@@ -136,7 +137,8 @@ def _head_ownership(specs, config, *, draft=False):
                     or max(1, total // tp) != spec.num_kv_heads
                 ):
                     raise ValueError(
-                        f"{name}: model KV head ownership disagrees with the local HND spec"
+                        f"{name}: model KV head ownership disagrees with the local "
+                        "HND spec"
                     )
                 # The field is inherited from vLLM's AttentionSpec, whose
                 # dataclass fields mypy cannot see with --follow-imports=skip.
@@ -146,7 +148,8 @@ def _head_ownership(specs, config, *, draft=False):
                 and config.parallel_config.tensor_parallel_size > 1
             ):
                 raise ValueError(
-                    f"{name}: a single local HND head needs its global head count or max_tp_shards"
+                    f"{name}: a single local HND head needs its global head count "
+                    "or max_tp_shards"
                 )
         resolved[name] = spec
     return resolved
@@ -207,8 +210,10 @@ def validate_shared_pool(config, cache_config, *, worker=True):
     )
     draft_names = shared_draft_names(cache_config, modules)
     speculative = getattr(config, "speculative_config", None)
-    if speculative is not None and speculative.use_eagle():
-        if (
+    if (
+        speculative is not None
+        and speculative.use_eagle()
+        and (
             not draft_names
             or not any(
                 target_group_specs(group, draft_names)
@@ -221,10 +226,12 @@ def validate_shared_pool(config, cache_config, *, worker=True):
                 for group in cache_config.kv_cache_groups
                 for name, spec in get_group_layer_layouts(group).items()
             )
-        ):
-            raise ValueError(
-                "Shared pool MTP requires explicit target and draft cache ownership from the runner"
-            )
+        )
+    ):
+        raise ValueError(
+            "Shared pool MTP requires explicit target and draft cache "
+            "ownership from the runner"
+        )
     for group in cache_config.kv_cache_groups:
         if getattr(group, "host_resident", False):
             raise ValueError(
@@ -243,7 +250,8 @@ def validate_shared_pool(config, cache_config, *, worker=True):
             if isinstance(item, MambaSpec):
                 if item.mamba_cache_mode != "align" or len(item.shapes) != 2:
                     raise ValueError(
-                        "Shared state requires aligned committed conv/recurrent checkpoints"
+                        "Shared state requires aligned committed conv/recurrent "
+                        "checkpoints"
                     )
                 continue
             if isinstance(item, MLAAttentionSpec):
@@ -255,7 +263,8 @@ def validate_shared_pool(config, cache_config, *, worker=True):
                     or item.block_size % ratio
                 ):
                     raise ValueError(
-                        "Shared MLA requires one replicated KV head with integral aligned compression"
+                        "Shared MLA requires one replicated KV head with integral "
+                        "aligned compression"
                     )
                 continue
             # Both MHA and GQA use FullAttentionSpec. GDN byte layouts are
@@ -537,7 +546,7 @@ class SharedPoolTransfer:
             layout for _, layout in self.request_state_layouts()
         ]
         if any(layout.replicated for layout in layouts):
-            from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
+            from .cuda_compat import (
                 build_layer_cache_bundles,
             )
 
@@ -546,7 +555,7 @@ class SharedPoolTransfer:
             }
             self.layer_bundles = build_layer_cache_bundles(specs)
         if self._prefetch_enabled:
-            from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
+            from .cuda_compat import (
                 build_layer_cache_bundles,
             )
 
@@ -569,7 +578,8 @@ class SharedPoolTransfer:
             )
             if self._prefetch_groups:
                 logger.info(
-                    "Shared pool P prefix prefetch enabled for %d/%d layer groups (validated shared-slot owners=%d)"
+                    "Shared pool P prefix prefetch enabled for %d/%d layer groups "
+                    "(validated shared-slot owners=%d)"
                     " with %d layers of lookahead",
                     len(self._prefetch_groups),
                     len(bundles),
@@ -578,7 +588,8 @@ class SharedPoolTransfer:
                 )
             else:
                 logger.info(
-                    "Shared pool P prefix prefetch disabled for overlapping cache buffers"
+                    "Shared pool P prefix prefetch disabled for overlapping cache "
+                    "buffers"
                 )
         self._registered = True
 
@@ -1011,7 +1022,8 @@ class SharedPoolTransfer:
                 self._receiver.raise_if_failed()
                 if not self._receiver.is_alive():
                     raise RuntimeError(
-                        "Layerwise receive thread exited before completing the current layer"
+                        "Layerwise receive thread exited before completing the "
+                        "current layer"
                     )
             self._receiver.raise_if_failed()
             return
@@ -1092,7 +1104,8 @@ class SharedPoolTransfer:
                 self.io.finish(session)
                 if session.logical_read_segments:
                     logger.info(
-                        "Ascend shared GET req=%s objects=%d logical_segments=%d submitted_segments=%d",
+                        "Ascend shared GET req=%s objects=%d logical_segments=%d "
+                        "submitted_segments=%d",
                         request.req_id,
                         len(session.plans),
                         session.logical_read_segments,

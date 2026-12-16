@@ -62,7 +62,8 @@ class YuanrongConfig:
 
 
 class YuanrongBackend(Backend):
-    # MSetD2H filters existing keys and applies NX on publish, so no connector-side existence check needed.
+    # MSetD2H filters existing keys and applies NX on publish, so no connector-side
+    # existence check needed.
     requires_exists_before_put = False
 
     def __init__(
@@ -74,7 +75,8 @@ class YuanrongBackend(Backend):
     ):
         if lazy_init:
             logger.warning(
-                "YuanrongBackend does not support lazy initialization; initializing eagerly."
+                "YuanrongBackend does not support lazy initialization; "
+                "initializing eagerly."
             )
         try:
             from yr.datasystem.hetero_client import HeteroClient  # type: ignore[import-not-found]
@@ -82,7 +84,8 @@ class YuanrongBackend(Backend):
             from yr.datasystem.object_client import WriteMode  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError(
-                "Please install openyuanrong-datasystem by following the instructions at "
+                "Please install openyuanrong-datasystem by following the "
+                "instructions at "
                 "https://atomgit.com/openeuler/yuanrong-datasystem/blob/master/docs/source_zh_cn/installation/installation_linux.md "  # noqa: E501
                 "to run vLLM with GPUStoreConnector."
             ) from exc
@@ -96,7 +99,8 @@ class YuanrongBackend(Backend):
             host, port = split_host_port(self.config.worker_addr)
         except Exception as exc:
             raise ValueError(
-                f"Invalid worker_addr {self.config.worker_addr} in yuanrong config, expected '<host>:<port>'."
+                f"Invalid worker_addr {self.config.worker_addr} in yuanrong config, "
+                "expected '<host>:<port>'."
             ) from exc
         enable_remote_h2d = enable_data_plane and self.config.enable_remote_h2d
         self.store = HeteroClient(
@@ -148,7 +152,8 @@ class YuanrongBackend(Backend):
             return self.store.batch_is_exist(keys)
         except Exception as exc:
             logger.error(
-                "Failed to check keys. keys_count=%d, type=%s, error=%s. Check network and yuanrong service.",
+                "Failed to check keys. keys_count=%d, type=%s, error=%s. Check "
+                "network and yuanrong service.",
                 len(keys),
                 type(exc).__name__,
                 exc,
@@ -173,7 +178,8 @@ class YuanrongBackend(Backend):
             )
             if failed_keys:
                 logger.error(
-                    "Failed to get %d keys out of %d. Check key existence and memory state.",
+                    "Failed to get %d keys out of %d. Check key existence and "
+                    "memory state.",
                     len(failed_keys),
                     len(keys),
                 )
@@ -182,7 +188,8 @@ class YuanrongBackend(Backend):
             return [1 if k in failed_set else 0 for k in keys]
         except Exception as exc:
             logger.error(
-                "Failed to get %d keys out of %d. type=%s, error=%s. Check network and yuanrong service.",
+                "Failed to get %d keys out of %d. type=%s, error=%s. Check network "
+                "and yuanrong service.",
                 len(failed_keys_for_log),
                 len(keys),
                 type(exc).__name__,
@@ -210,7 +217,8 @@ class YuanrongBackend(Backend):
             return True
         except Exception as exc:
             logger.error(
-                "Failed to put %d keys out of %d. type=%s, error=%s. Check network and yuanrong service.",
+                "Failed to put %d keys out of %d. type=%s, error=%s. Check network "
+                "and yuanrong service.",
                 len(failed_keys_for_log),
                 len(keys),
                 type(exc).__name__,

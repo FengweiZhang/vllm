@@ -100,7 +100,8 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
     elif "mooncake_rpc_port" in extra_config:
         rpc_port = extra_config["mooncake_rpc_port"]
         logger.warning(
-            "It is recommended to use the lookup_rpc_port, as the mooncake_rpc_port will be removed in the future."
+            "It is recommended to use the lookup_rpc_port, as the "
+            "mooncake_rpc_port will be removed in the future."
         )
     logger.debug("Base URL: %s, RPC Port: %s", base_url, rpc_port)
     return f"ipc://{base_url}/lookup_rpc_port_{rpc_port}_dp_rank{dp_index}"
@@ -252,7 +253,8 @@ class LookupKeyServer:
                                 **kwargs,
                             )
                             logger.debug(
-                                "KV pool lookup response token_len=%d groups=%s hit_tokens=%d",
+                                "KV pool lookup response token_len=%d groups=%s "
+                                "hit_tokens=%d",
                                 token_len,
                                 kv_group_ids,
                                 result.hit_length,

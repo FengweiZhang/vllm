@@ -151,9 +151,11 @@ class RequestTracker:
     ):
         """For mamba align groups, each step will:
             - Firstly, remove some previous blocks and append some necessary null blocks
-            - Secondly, move the speculative blocks(maybe all or partially) to the last position for reuse
+            - Secondly, move the speculative blocks(maybe all or partially) to the last
+            position for reuse
             - Finally, allocate a new block
-        so, if a speculative block is moved to last position and replaced with null block,
+        so, if a speculative block is moved to last position and replaced with null
+        block,
         we also need to update the previous allocated_block_ids to 0.
         """
         if (

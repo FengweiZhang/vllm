@@ -202,7 +202,8 @@ def infer_group_cache_families(
             families.append(infer_cache_family_from_ratio(next(iter(group_ratios))))
         else:
             logger.debug(
-                "KV cache group has mixed layer compress ratios %s for layers %s; using mixed cache family.",
+                "KV cache group has mixed layer compress ratios %s for layers %s; "
+                "using mixed cache family.",
                 sorted(group_ratios, key=lambda ratio: -1 if ratio is None else ratio),
                 layer_names,
             )

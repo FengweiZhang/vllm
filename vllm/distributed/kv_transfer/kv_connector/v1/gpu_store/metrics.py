@@ -117,7 +117,10 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
         self._load_get_duration = create_metric_per_engine(
             self._histogram_cls(
                 name="vllm:ascend_store_load_get_duration_seconds",
-                documentation="Histogram of per-worker non-layerwise AscendStore Backend.get duration.",
+                documentation=(
+                    "Histogram of per-worker non-layerwise AscendStore Backend.get "
+                    "duration."
+                ),
                 buckets=LOAD_GET_HISTOGRAM_BUCKETS,
                 labelnames=labelnames,
             ),
@@ -126,7 +129,9 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
         self._load_get_keys = create_metric_per_engine(
             self._counter_cls(
                 name="vllm:ascend_store_load_get_keys_total",
-                documentation="Number of keys passed to completed AscendStore Backend.get calls.",
+                documentation=(
+                    "Number of keys passed to completed AscendStore Backend.get calls."
+                ),
                 labelnames=labelnames,
             ),
             per_engine_labelvalues,
@@ -141,10 +146,8 @@ class AscendStorePromMetrics(KVConnectorPromMetrics):
         if metric is not None:
             metric.inc(transfer_stats_data.get("load_get_keys", 0))
         metric = self._delayed_release_requests.get(engine_idx)
-        if metric is not None:
-            if "delayed_release_requests" in transfer_stats_data:
-                metric.set(transfer_stats_data["delayed_release_requests"])
+        if (metric is not None) and ("delayed_release_requests" in transfer_stats_data):
+            metric.set(transfer_stats_data["delayed_release_requests"])
         metric = self._delayed_release_blocks.get(engine_idx)
-        if metric is not None:
-            if "delayed_release_blocks" in transfer_stats_data:
-                metric.set(transfer_stats_data["delayed_release_blocks"])
+        if (metric is not None) and ("delayed_release_blocks" in transfer_stats_data):
+            metric.set(transfer_stats_data["delayed_release_blocks"])

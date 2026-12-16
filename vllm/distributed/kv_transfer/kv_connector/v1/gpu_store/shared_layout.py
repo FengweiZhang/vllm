@@ -162,7 +162,8 @@ class RequestStateLayout:
                     or not cache[0].is_contiguous()
                 ):
                     raise ValueError(
-                        "Circular cache requires contiguous content inside each physical page"
+                        "Circular cache requires contiguous content inside each "
+                        "physical page"
                     )
                 size = cache[0].numel() * cache.element_size()
                 stride = cache.stride(0) * cache.element_size()
@@ -263,7 +264,8 @@ def _packed_state(spec, caches, num_blocks):
             or not cache[0].is_contiguous()
         ):
             raise ValueError(
-                "State binding requires packed components with an explicit common page stride"
+                "State binding requires packed components with an explicit common "
+                "page stride"
             )
         offset += cache[0].numel() * cache.element_size()
     if offset != spec.state_content_size_bytes or stride < offset:
@@ -366,11 +368,13 @@ class SharedPoolLayout:
             or not 0 <= rank < local_tp
         ):
             raise ValueError(
-                "Store TP must be a positive multiple of local TP, with a valid local rank"
+                "Store TP must be a positive multiple of local TP, with a valid "
+                "local rank"
             )
         if not cache_prefix:
             raise ValueError(
-                "Shared pool requires an explicit cache_prefix identifying model weights/epoch"
+                "Shared pool requires an explicit cache_prefix identifying model "
+                "weights/epoch"
             )
         if chunk_size <= 0 or hash_block_size <= 0 or chunk_size % hash_block_size:
             raise ValueError("Store chunk must align with prefix hashes")
@@ -390,7 +394,8 @@ class SharedPoolLayout:
         }
         if len(limits) > 1:
             raise ValueError(
-                "A Store object requires the same head shard ownership across its layers"
+                "A Store object requires the same head shard ownership across its "
+                "layers"
             )
         self.store_tp = 1 if self.mla else next(iter(limits), store_tp)
         self.local_tp = min(local_tp, self.store_tp)

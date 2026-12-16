@@ -135,5 +135,8 @@ class LayerwiseKeyBuilder:
         drift from the scheduler's full-key format.
         """
         pp_tag = f"@pp{pp_rank}" if self.pp_size > 1 else ""
-        key = f"{model_name}@partial@{req_id}@{group_id}@{block_index}@{end_token}{pp_tag}@{head_or_tp_rank}"
+        key = (
+            f"{model_name}@partial@{req_id}@{group_id}"
+            f"@{block_index}@{end_token}{pp_tag}@{head_or_tp_rank}"
+        )
         return self._add_shard_coordinates(key, group_id, pcp_rank, dcp_rank)

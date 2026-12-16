@@ -142,13 +142,15 @@ class MemcacheStoreLayoutIO:
             result = self.backend.batch_remove_lease(sorted(keys))
         except Exception:
             logger.exception(
-                "Shared pool read lease cleanup failed for %d keys; backend TTL will reclaim them",
+                "Shared pool read lease cleanup failed for %d keys; backend TTL "
+                "will reclaim them",
                 len(keys),
             )
             return
         if result != 0:
             logger.error(
-                "Shared pool lease cleanup returned %s for %d keys; backend TTL will reclaim leases",
+                "Shared pool lease cleanup returned %s for %d keys; backend TTL "
+                "will reclaim leases",
                 result,
                 len(keys),
             )
@@ -279,7 +281,8 @@ class MemcacheStoreLayoutIO:
         return [item for item in ranges if not completed[item[0]][item[1]]]
 
     def copy_save_layer(self, sessions, owners, send):
-        """Combine writes for one physical layer. Publication stays with the step owner."""
+        """Combine writes for one physical layer. Publication stays with the step
+        owner."""
         entries: list[tuple[StoreIOSession, int, int, PoolRange]] = []
         for session in sessions:
             if not session.writing:

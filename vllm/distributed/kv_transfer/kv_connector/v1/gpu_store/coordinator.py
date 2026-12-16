@@ -153,7 +153,8 @@ class AscendStoreCoordinator:
         assert len(kv_cache_groups) == len(group_block_sizes)
         assert len(kv_cache_groups) == len(group_cache_families)
         assert scheduler_block_size % hash_block_size == 0, (
-            f"scheduler_block_size ({scheduler_block_size}) must be a multiple of hash_block_size ({hash_block_size})"
+            f"scheduler_block_size ({scheduler_block_size}) must be a multiple of "
+            f"hash_block_size ({hash_block_size})"
         )
 
         self.kv_cache_groups = kv_cache_groups
@@ -182,7 +183,8 @@ class AscendStoreCoordinator:
                 "block_size must be divisible by hash_block_size"
             )
             assert scheduler_block_size % effective_block_size == 0, (
-                "scheduler_block_size must be a multiple of each group's effective block_size"
+                "scheduler_block_size must be a multiple of each group's effective "
+                "block_size"
             )
 
         self.eagle_group_ids: set[int] = set()
@@ -355,7 +357,8 @@ class AscendStoreCoordinator:
             else self.lcm_block_size
         )
         assert aligned_token_len % alignment == 0, (
-            f"aligned_token_len ({aligned_token_len}) must be a multiple of alignment ({alignment})"
+            f"aligned_token_len ({aligned_token_len}) must be a multiple of "
+            f"alignment ({alignment})"
         )
         # Stores retain the request's replay checkpoint. Lookups must probe
         # every possible checkpoint: a shorter request may have published a
@@ -774,7 +777,8 @@ def _reachable_block_mask(
     unsupported = set(kwargs) - accepted
     if unsupported:
         logger.debug(
-            "KV cache manager %s does not accept reachable_block_mask kwargs %s; ignoring them.",
+            "KV cache manager %s does not accept reachable_block_mask kwargs %s; "
+            "ignoring them.",
             manager_cls.__name__,
             sorted(unsupported),
         )

@@ -61,7 +61,8 @@ def get_bulk_by_memory_location(
     for memory_location, indices in indices_by_location.items():
         if not indices:
             continue
-        # Start each TP rank at a different key to spread concurrent reads across the pool.
+        # Start each TP rank at a different key to spread concurrent reads across the
+        # pool.
         rotation = tp_rank % len(indices)
         indices = indices[rotation:] + indices[:rotation]
         batch_keys = [keys[i] for i in indices]
@@ -283,7 +284,8 @@ class KVTransferThread(threading.Thread):
         """Validate range metadata and omit zero-sized segments."""
         if not (len(all_buffers) == len(all_sizes) == len(all_offsets) == len(keys)):
             raise ValueError(
-                "Layerwise range metadata must contain one buffer/size/offset row per key"
+                "Layerwise range metadata must contain one buffer/size/offset row "
+                "per key"
             )
         has_zero_size = False
         for buffers, sizes, offsets in zip(
@@ -351,10 +353,12 @@ class KVTransferThread(threading.Thread):
                         self._handle_request_exception(request_data)
                     except Exception:
                         logger.exception(
-                            "Failed to clean up KV transfer request after an unexpected dispatch error"
+                            "Failed to clean up KV transfer request after an "
+                            "unexpected dispatch error"
                         )
                 logger.error(
-                    "Error in KVCacheTransferThread(%s). type=%s, error=%s. Check thread state and request processing.",
+                    "Error in KVCacheTransferThread(%s). type=%s, error=%s. Check "
+                    "thread state and request processing.",
                     self.name,
                     type(e).__name__,
                     e,
@@ -390,7 +394,8 @@ class KVTransferThread(threading.Thread):
             return exists_list
         except Exception as e:
             logger.error(
-                "Remote connection failed in lookup. type=%s, error=%s. Check network and remote store.",
+                "Remote connection failed in lookup. type=%s, error=%s. Check "
+                "network and remote store.",
                 type(e).__name__,
                 e,
             )
@@ -575,7 +580,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
         )
         if len(expanded_keys) % len(keys) != 0:
             logger.error(
-                "Prefill-PP key adaptor expanded %s logical keys to an invalid count %s",
+                "Prefill-PP key adaptor expanded %s logical keys to an invalid "
+                "count %s",
                 len(keys),
                 len(expanded_keys),
             )
@@ -624,7 +630,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                     self._fatal_error,
                 )
                 # No source KV is read, but completion must release Scheduler pins.
-                # Reject without registering jobs, advancing offsets, or emitting BlockStored.
+                # Reject without registering jobs, advancing offsets, or emitting
+                # BlockStored.
                 with self.completed_events_lock:
                     for request in requests:
                         if request.event_id is not None:
@@ -1073,7 +1080,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
             #  1        0 / 2            2      2, 6, ...
             #  1        1 / 3            3      3, 7, ...
             if group_id in self.sharded_mamba_group_ids:
-                # Each TP/PCP rank saves its own head shard for every candidate checkpoint.
+                # Each TP/PCP rank saves its own head shard for every candidate
+                # checkpoint.
                 shard_rank, shard_size = 0, 1
             else:
                 shard_rank = self.pcp_rank * tp_replicas + self.tp_rank % tp_replicas
@@ -1164,7 +1172,8 @@ class KVCacheStoreSendingThread(_WholeBlockKVTransferThread):
                         else "unknown"
                     )
                     logger.warning(
-                        "Skipping KV pool key without local descriptors: request=%s group=%d pp_rank=%s key=%s",
+                        "Skipping KV pool key without local descriptors: "
+                        "request=%s group=%d pp_rank=%s key=%s",
                         req_id,
                         group_id,
                         pp_rank,
@@ -1326,7 +1335,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
     def get_and_clear_receive_results(
         self, loading_req_ids: set[str], preempted_req_ids: set[str]
     ) -> tuple[set[str], set[str]]:
-        """Consume each completed receive with its failure status under the same lock."""
+        """Consume each completed receive with its failure status under the same
+        lock."""
         with self.done_task_lock:
             self.finished_requests.difference_update(preempted_req_ids)
             self.failed_requests.difference_update(preempted_req_ids)
@@ -1425,7 +1435,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
             if not key_list:
                 self.set_finished_request(req_id)
                 return
-            # With explicit memory locations, rotate keys within each group and restore input order.
+            # With explicit memory locations, rotate keys within each group and restore
+            # input order.
             # Otherwise rotate the whole batch together with its block IDs.
             rotation = self.tp_rank % len(key_list)
             if memory_locations is None and rotation:
@@ -1434,7 +1445,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 size_list = size_list[rotation:] + size_list[:rotation]
                 block_id_list = block_id_list[rotation:] + block_id_list[:rotation]
             logger.debug(
-                "KV pool async recv calls backend get request=%s token_len=%d groups=%s keys=%d sample_keys=%s",
+                "KV pool async recv calls backend get request=%s token_len=%d "
+                "groups=%s keys=%d sample_keys=%s",
                 req_id,
                 token_len,
                 group_ids,
@@ -1477,7 +1489,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
                 with self._invalid_block_ids_lock:
                     self._invalid_block_ids.update(missing_block_ids)
             logger.debug(
-                "KV pool async recv backend get returned request=%s token_len=%d groups=%s keys=%d",
+                "KV pool async recv backend get returned request=%s token_len=%d "
+                "groups=%s keys=%d",
                 req_id,
                 token_len,
                 group_ids,
@@ -1498,7 +1511,8 @@ def record_failed_blocks(
             failed_blocks.add(block_id)
     if failed_blocks:
         logger.error(
-            "Failed to load blocks. failed_count=%d, failed_blocks=%s. Check block availability and memory state.",
+            "Failed to load blocks. failed_count=%d, failed_blocks=%s. Check block "
+            "availability and memory state.",
             len(failed_blocks),
             failed_blocks,
         )

@@ -30,15 +30,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.dspark_prefix_cache 
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.hisparse.layout import (
     has_hisparse_cache_layout,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.layerwise_cache_layout import (
-    has_shared_kv_sources,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.pool_scheduler import (
-    LayerwiseKVPoolScheduler,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise.pool_worker import (
-    LayerwiseKVPoolWorker,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.lookup_key import (
     LookupKeyServer,
 )
@@ -72,6 +63,16 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
+
+from .layerwise.layerwise_cache_layout import (
+    has_shared_kv_sources,
+)
+from .layerwise.pool_scheduler import (
+    LayerwiseKVPoolScheduler,
+)
+from .layerwise.pool_worker import (
+    LayerwiseKVPoolWorker,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -234,7 +235,7 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.shared_pool_enabled:
             # Import only for the opt-in format; legacy paths do not acquire a
             # dependency on the new upstream StoreLayout API.
-            from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.shared_transfer import (
+            from .shared_transfer import (
                 shared_pool_uses_layerwise,
                 validate_shared_pool,
             )
@@ -432,7 +433,8 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self,
         metadata: dict[tuple[int, int], "KVConnectorHandshakeMetadata"],
     ) -> None:
-        """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
+        """Ignore P/D handshake metadata because AscendStore handles PP via pool
+        keys."""
         pass
 
     def get_num_new_matched_tokens(
@@ -661,7 +663,8 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if not hasattr(mamba_state_or_copy_bufs, "do_mamba_copy_for_layer"):
             raise TypeError(
                 "prepare_mamba_state_copy expects a mamba hybrid model state with "
-                f"do_mamba_copy_for_layer, got {type(mamba_state_or_copy_bufs).__name__}"
+                "do_mamba_copy_for_layer, got "
+                f"{type(mamba_state_or_copy_bufs).__name__}"
             )
         self._mamba_state = mamba_state_or_copy_bufs
         return True

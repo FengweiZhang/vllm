@@ -63,7 +63,8 @@ def is_hisparse_ascendstore_enabled(
 def _checkpoint_identity(
     model: ModelConfig,
 ) -> tuple[str, str | None, str | None, str, str | None]:
-    # Core keeps the original URI in model_weights when downloading to a temporary directory.
+    # Core keeps the original URI in model_weights when downloading to a temporary
+    # directory.
     source = (model.model_weights or model.model).rstrip("/")
     if not model.model_weights and not os.path.isabs(source) and os.path.exists(source):
         source = os.path.abspath(source)
@@ -116,7 +117,8 @@ def build_pool_key_namespace(
     *,
     group_sharding: tuple[tuple[int, int], ...] = (),
 ) -> str:
-    """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
+    """Fingerprint the model and transferable pages, including cache group sharding
+    under PCP."""
     model = vllm_config.model_config
     if not has_hisparse_cache_layout(config):
         name = model.model.rstrip("/").split("/")[-1]
@@ -156,10 +158,12 @@ def build_pool_key_namespace(
 
 
 def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
-    """Reserve alignment padding once for the device slab shared by all device descriptors.
+    """Reserve alignment padding once for the device slab shared by all device
+    descriptors.
 
     Core uses their common size for one allocation. Only the device descriptors need
-    replacing, so the allocation config can share the original groups and Host descriptors.
+    replacing, so the allocation config can share the original groups and Host
+    descriptors.
     """
     original_tensors = kv_cache_config.kv_cache_tensors
     device_sizes = {
@@ -169,7 +173,8 @@ def aligned_hisparse_allocation_config(kv_cache_config: KVCacheConfig) -> KVCach
     }
     if len(device_sizes) != 1:
         raise ValueError(
-            f"HiSparse alignment requires one shared device slab size, got {sorted(device_sizes)}."
+            "HiSparse alignment requires one shared device slab size, got "
+            f"{sorted(device_sizes)}."
         )
     (size,) = device_sizes
     allocation_config = copy(kv_cache_config)
@@ -233,7 +238,8 @@ def plan_hisparse_store_views(
     host_num_blocks = config.hisparse_host_num_blocks
     if host_num_blocks is None:
         raise ValueError(
-            "HiSparse Host pool must be sized before AscendStore registers KV cache views."
+            "HiSparse Host pool must be sized before AscendStore registers KV "
+            "cache views."
         )
     excluded_layer_names = set()
     normalized_caches = {}
@@ -270,7 +276,8 @@ def _hisparse_page_geometry(
 
     Each layer contributes its name, dtype, tokens per block, bytes per page, head size,
     KV head count, scale dimension and scale dtype, in that order. Addresses and pool
-    capacity may vary between workers. Bump the namespace for incompatible format changes.
+    capacity may vary between workers. Bump the namespace for incompatible format
+    changes.
     """
     groups = []
     layers = set()
