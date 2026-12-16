@@ -641,9 +641,16 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # then let each cache owner copy its own recurrent state before use.
         if self._loaded_layer != layer:
             worker.wait_for_layer_load()
-            # CUDA's attention wrapper returns directly to attention here.
-            # Ascend records the gate in wait_for_kv_layer_from_connector.
-            record_attention_load_kv()
+            # CUDA's wrapper enters attention here. The eager tail save may
+            # start only when a separate update op has already written KV.
+            kv_written = False
+            if worker._enable_early_tail_save:
+                context = self._vllm_config.compilation_config.static_forward_context
+                backend = getattr(context.get(layer_name), "attn_backend", None)
+                kv_written = not getattr(
+                    backend, "forward_includes_kv_cache_update", True
+                )
+            record_attention_load_kv(kv_written=kv_written)
             self._loaded_layer = layer
         # Mamba state copy must run AFTER this layer's load finishes,
         # otherwise the copy would race with the in-flight layerwise load and

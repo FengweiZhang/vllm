@@ -82,23 +82,20 @@ def get_attention_load_gate() -> AttentionLoadGate:
     return gate
 
 
-def record_attention_load_kv() -> None:
-    """Allow future-layer loads after the current layer's load has completed."""
+def record_attention_load_kv(*, kv_written: bool = False) -> None:
+    """Release prefetch and, after a separate CUDA KV update, the tail save."""
     with _lock:
         gate = _attention_load_gate
     if gate is not None:
         gate.record()
+        if kv_written and gate.on_attention_enter is not None:
+            on_attention_enter = gate.on_attention_enter
+            gate.on_attention_enter = None
+            on_attention_enter()
 
 
 @contextmanager
 def attention_transfer_window():
     """Allow transfers that can overlap attention."""
-    with _lock:
-        load_gate = _attention_load_gate
-    if load_gate is not None:
-        load_gate.record()
-        on_attention_enter = load_gate.on_attention_enter
-        if on_attention_enter is not None:
-            load_gate.on_attention_enter = None
-            on_attention_enter()
+    record_attention_load_kv(kv_written=True)
     yield

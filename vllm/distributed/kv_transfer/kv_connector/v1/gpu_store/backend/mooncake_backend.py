@@ -6,6 +6,7 @@ import os
 import threading
 from dataclasses import dataclass
 from typing import Any, NamedTuple
+from weakref import WeakValueDictionary
 
 import regex as re
 import torch
@@ -54,6 +55,58 @@ MOONCAKE_LAYERWISE_CLIENT_METHODS = (
     "batch_get_session_end",
 )
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
+
+
+class _SharedTransferEngine:
+    """Share the worker's Mooncake engine and registrations across Store clients."""
+
+    _lock = threading.Lock()
+    _engines: WeakValueDictionary[tuple[str, ...], "_SharedTransferEngine"] = (
+        WeakValueDictionary()
+    )
+
+    @classmethod
+    def acquire(cls, hostname: str, config: "MooncakeStoreConfig"):
+        args = (hostname, config.metadata_server, config.protocol, config.device_name)
+        with cls._lock:
+            shared = cls._engines.get(args)
+            if shared is None:
+                shared = cls(*args)
+                cls._engines[args] = shared
+            return shared
+
+    def __init__(self, *args: str):
+        from mooncake.engine import TransferEngine
+
+        self.engine = TransferEngine()
+        ret = self.engine.initialize(*args)
+        if ret != 0:
+            raise RuntimeError(f"Mooncake TransferEngine initialization failed: {ret}")
+        self._regions: dict[int, tuple[int, int]] = {}
+
+    def register_buffer(self, ptr: int, size: int) -> int:
+        with self._lock:
+            length, users = self._regions.get(ptr, (size, 0))
+            if size != length:
+                raise ValueError(f"Conflicting Mooncake region sizes at {ptr:#x}")
+            if not users:
+                ret = self.engine.register_memory(ptr, size)
+                if ret != 0:
+                    return ret
+            self._regions[ptr] = (length, users + 1)
+            return 0
+
+    def unregister_buffer(self, ptr: int) -> int:
+        with self._lock:
+            length, users = self._regions[ptr]
+            if users == 1:
+                ret = self.engine.unregister_memory(ptr)
+                if ret != 0:
+                    return ret
+                del self._regions[ptr]
+            else:
+                self._regions[ptr] = (length, users - 1)
+            return 0
 
 
 def _emit_whole_key_debug_event(direction: str, key_count: int) -> None:
@@ -388,8 +441,8 @@ class MooncakeBackend(Backend):
                 f"MooncakeBackend does not support protocol {self.config.protocol!r}."
             )
         self.store: Any | None = None
-        # Only device regions registered directly with this store. GlobalTE
-        # releases and restores its own registrations in the worker hooks.
+        # The CUDA runner delegates both registration paths to the connector.
+        self._shared_te: _SharedTransferEngine | None = None
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
@@ -409,19 +462,23 @@ class MooncakeBackend(Backend):
         """Release the store's engine reference after its transfer threads exit."""
         with self._store_init_lock:
             if self.store is not None:
+                if self._shared_te is not None:
+                    self.unregister_kv_caches()
                 result = self.store.close()
                 if result not in (None, 0):
                     raise RuntimeError(f"Mooncake store close failed: {result}")
                 self.store = None
+                self._shared_te = None
+                self._device_regions.clear()
+                self._released_regions.clear()
                 self.local_seg = None
                 self._store_initialized = False
 
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
-        # CUDA Mooncake owns its TransferEngine and memory registrations.
         if extra_config and extra_config.get("qos_priority") is not None:
             raise ValueError("qos_priority requires the Ascend HIXL transport")
         self._use_fabric_mem = False
-        self._use_store_independent_te = True
+        self._use_store_independent_te = False
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -492,7 +549,7 @@ class MooncakeBackend(Backend):
             )
             raise RuntimeError(msg)
         if (
-            self._use_store_independent_te
+            self._shared_te is None
             and self._contribute_memory
             and self.config.preferred_segment
         ):
@@ -521,8 +578,6 @@ class MooncakeBackend(Backend):
     ) -> int:
         """setup(config) path. The store owns its TransferEngine."""
         self.local_seg = local_hostname
-        # Buffer sizing matches the keyword path: a local buffer only when this
-        # process contributes memory outside fabric-mem / store-independent-TE mode.
         setup_cfg: dict[str, object] = {
             "local_hostname": local_hostname,
             "metadata_server": self.config.metadata_server,
@@ -561,10 +616,7 @@ class MooncakeBackend(Backend):
         setup_kwargs.update(self._prefetch_conf.knobs)
         if self.config.tenant_id != DEFAULT_TENANT_ID:
             setup_kwargs["tenant_id"] = self.config.tenant_id
-        # Scheduler clients only query the master. rpc_only skips TransferEngine
-        # init, so this process does not AdxlEngine::Initialize on the replica's
-        # first NPU. A shared or store-owned ascend engine stays alive across
-        # worker sleep and exhausts HCCL streams during training.
+        # Scheduler clients only query the master and need no GPU engine.
         if not self._contribute_memory:
             self.local_seg = local_hostname
             return store.setup(
@@ -578,12 +630,15 @@ class MooncakeBackend(Backend):
                 **setup_kwargs,
             )
         self.local_seg = local_hostname
+        if not self._use_store_independent_te:
+            self._shared_te = _SharedTransferEngine.acquire(local_hostname, self.config)
+            engine = self._shared_te.engine
+            self.local_seg = f"{local_hostname}:{engine.get_rpc_port()}"
+            setup_kwargs["engine"] = engine.get_engine()
         return store.setup(
             local_hostname=self.local_seg,
             metadata_server=self.config.metadata_server,
-            global_segment_size=self.config.global_segment_size
-            if self._contribute_memory
-            else 0,
+            global_segment_size=self.config.global_segment_size,
             local_buffer_size=self.config.local_buffer_size,
             protocol=self.config.protocol,
             rdma_devices=self.config.device_name,
@@ -615,20 +670,26 @@ class MooncakeBackend(Backend):
             raise ValueError("Mooncake does not support Host pool buffers")
         ptrs, sizes = buffer_arrays(buffers)
         assert self.store is not None
+        registrar = self._shared_te or self.store
         for ptr, size in zip(ptrs, sizes, strict=True):
-            ret = self.store.register_buffer(ptr, size)
+            if ptr in self._device_regions and ptr not in self._released_regions:
+                if self._device_regions[ptr] != size:
+                    raise ValueError(f"Conflicting Mooncake region sizes at {ptr:#x}")
+                continue
+            ret = registrar.register_buffer(ptr, size)
             if ret != 0:
                 raise RuntimeError(
                     f"Mooncake register_buffer failed for {ptr:#x} with code {ret}"
                 )
             self._device_regions[ptr] = size
+            self._released_regions.discard(ptr)
 
     def unregister_kv_caches(self) -> None:
         for ptr in self._device_regions:
             if ptr in self._released_regions:
                 continue
             assert self.store is not None
-            ret = self.store.unregister_buffer(ptr)
+            ret = (self._shared_te or self.store).unregister_buffer(ptr)
             if ret != 0:
                 raise RuntimeError(
                     f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret}"
@@ -640,7 +701,7 @@ class MooncakeBackend(Backend):
             if ptr not in self._released_regions:
                 continue
             assert self.store is not None
-            ret = self.store.register_buffer(ptr, size)
+            ret = (self._shared_te or self.store).register_buffer(ptr, size)
             if ret != 0:
                 raise RuntimeError(
                     f"Mooncake register_buffer failed for {ptr:#x} with code {ret}"
