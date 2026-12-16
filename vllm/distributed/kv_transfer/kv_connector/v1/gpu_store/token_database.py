@@ -51,7 +51,7 @@ class ChunkedTokenDatabase:
                 raise ValueError(f"Expected CUDA [B,H,N,C] KV pages for {name}")
             ratio = cache.shape[0] // num_blocks
             page = cache[:ratio]
-            if not page.is_contiguous():
+            if not (page.is_contiguous() or page.transpose(1, 2).is_contiguous()):
                 raise ValueError(f"GPUStore needs dense pages for {name}, use LBNHC")
             bases.append(cache.data_ptr())
             strides.append(cache.stride(0) * cache.element_size() * ratio)

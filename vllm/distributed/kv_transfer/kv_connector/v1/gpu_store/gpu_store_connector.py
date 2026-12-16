@@ -23,11 +23,16 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
+from .layerwise.pool_worker import LayerwiseKVPoolWorker
 from .pool_scheduler import GPUStoreMetadata, KVPoolScheduler
 from .pool_worker import KVPoolWorker
 
 
 class GPUStoreConnector(KVConnectorBase_V1):
+    @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
+        return extra_config.get("use_layerwise", False)
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         return False
@@ -46,8 +51,12 @@ class GPUStoreConnector(KVConnectorBase_V1):
         extra = self._kv_transfer_config.kv_connector_extra_config
         if extra.get("backend", "mooncake") != "mooncake":
             raise ValueError("GPUStoreConnector requires backend=mooncake")
-        if extra.get("use_layerwise"):
-            raise ValueError("Layerwise support is not enabled")
+        self.use_layerwise = extra.get("use_layerwise", False)
+        if not isinstance(self.use_layerwise, bool):
+            raise ValueError("use_layerwise must be a boolean")
+        depth = extra.get("layerwise_prefetch_layers", 2)
+        if type(depth) is not int or depth <= 0:
+            raise ValueError("layerwise_prefetch_layers must be a positive integer")
         if extra.get("load_async") or not extra.get("discard_partial_chunks", True):
             raise ValueError("GPUStore requires synchronous loads and complete blocks")
         if extra.get("layerwise_num_shared_buffers") is not None:
@@ -76,7 +85,11 @@ class GPUStoreConnector(KVConnectorBase_V1):
         else:
             engine_id = self._kv_transfer_config.engine_id
             assert engine_id is not None
-            self.connector_worker = KVPoolWorker(engine_id, kv_cache_config)
+            self.connector_worker = (
+                LayerwiseKVPoolWorker(engine_id, kv_cache_config, depth)
+                if self.use_layerwise
+                else KVPoolWorker(engine_id, kv_cache_config)
+            )
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
@@ -102,13 +115,23 @@ class GPUStoreConnector(KVConnectorBase_V1):
         # Fence prior reads of device memory before Core can reuse the blocks.
         self.connector_worker.wait_for_previous_save()
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        # Save-only steps may defer start_load_kv until after the forward.
+        if isinstance(self.connector_worker, LayerwiseKVPoolWorker):
+            assert isinstance(connector_metadata, GPUStoreMetadata)
+            self.connector_worker.prepare_layerwise_step(connector_metadata)
+
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
+        if self.use_layerwise:
+            return
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, GPUStoreMetadata)
         self.connector_worker.start_load_kv(metadata)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        pass
+        if isinstance(self.connector_worker, LayerwiseKVPoolWorker):
+            self.connector_worker.wait_for_layer_load(layer_name)
 
     def save_kv_layer(
         self,
@@ -117,9 +140,19 @@ class GPUStoreConnector(KVConnectorBase_V1):
         attn_metadata: AttentionMetadata,
         **kwargs: Any,
     ) -> None:
-        pass
+        if isinstance(self.connector_worker, LayerwiseKVPoolWorker):
+            self.connector_worker.save_kv_layer(layer_name)
+
+    def finish_forward(self) -> None:
+        if (
+            isinstance(self.connector_worker, LayerwiseKVPoolWorker)
+            and self.has_connector_metadata()
+        ):
+            self.connector_worker.finish_forward()
 
     def wait_for_save(self) -> None:
+        if self.use_layerwise:
+            return
         metadata = self._get_connector_metadata()
         assert isinstance(metadata, GPUStoreMetadata)
         self.connector_worker.wait_for_save(metadata)

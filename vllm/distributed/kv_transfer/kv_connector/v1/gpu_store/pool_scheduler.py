@@ -10,6 +10,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.request import Request
 
+from .backend.mooncake_backend import MooncakeBackend
 from .lookup_key import LookupKeyClient
 from .token_database import BlockBatch, make_block_key
 
@@ -25,9 +26,20 @@ class RequestTracker:
 
 
 @dataclass
+class ReqMeta:
+    req_id: str
+    block_ids: list[int]
+    load_entries: list[tuple[str, int]]
+    save_entries: list[tuple[str, int]]
+    is_last_chunk: bool
+
+
+@dataclass
 class GPUStoreMetadata(KVConnectorMetadata):
     loads: BlockBatch = field(default_factory=lambda: BlockBatch([], []))
     saves: BlockBatch = field(default_factory=lambda: BlockBatch([], []))
+    requests: list[ReqMeta] = field(default_factory=list)
+    retired: set[str] = field(default_factory=set)
 
 
 class KVPoolScheduler:
@@ -46,7 +58,11 @@ class KVPoolScheduler:
         self.hashes_per_block = block_size // hash_block_size
         self.load_specs: dict[str, tuple[int, int]] = {}
         self._request_trackers: dict[str, RequestTracker] = {}
-        self.lookup = LookupKeyClient(transfer.engine_id)
+        self.lookup = (
+            MooncakeBackend(scheduler=True, layerwise=True)
+            if self.use_layerwise
+            else LookupKeyClient(transfer.engine_id)
+        )
 
     def _keys(self, request: Request, start: int, end: int) -> list[str]:
         # The chained hash at the end of each transfer block names its prefix.
@@ -104,14 +120,19 @@ class KVPoolScheduler:
         tracker = self._request_trackers[req_id]
         request = tracker.request
         spec = self.load_specs.pop(req_id, None)
+        load_entries = []
+        save_entries = []
         if spec is not None:
             first, last = (n // self.block_size for n in spec)
-            meta.loads.keys.extend(self._keys(request, first, last))
-            meta.loads.block_ids.extend(tracker.block_ids[first:last])
+            keys = self._keys(request, first, last)
+            if self.use_layerwise:
+                load_entries = list(zip(keys, range(first, last), strict=True))
+            else:
+                meta.loads.keys.extend(keys)
+                meta.loads.block_ids.extend(tracker.block_ids[first:last])
             tracker.num_saved_tokens = spec[1]
         decoding = computed >= tracker.prefill_end_tokens
-        if not (self.save_decode_cache if decoding else self.can_put):
-            return
+        can_save = self.save_decode_cache if decoding else self.can_put
         # Decode can complete a page with no new block allocation. Limit saves
         # to committed hashes and keep the partial tail for the following step.
         first = tracker.num_saved_tokens // self.block_size
@@ -119,17 +140,30 @@ class KVPoolScheduler:
             (computed + scheduled) // self.block_size,
             len(request.block_hashes) // self.hashes_per_block,
         )
-        if last > first:
-            meta.saves.keys.extend(self._keys(request, first, last))
-            meta.saves.block_ids.extend(tracker.block_ids[first:last])
+        if can_save and spec is None and last > first:
+            keys = self._keys(request, first, last)
+            if self.use_layerwise:
+                save_entries = list(zip(keys, range(first, last), strict=True))
+            else:
+                meta.saves.keys.extend(keys)
+                meta.saves.block_ids.extend(tracker.block_ids[first:last])
             tracker.num_saved_tokens = last * self.block_size
+        if load_entries or save_entries:
+            meta.requests.append(
+                ReqMeta(
+                    req_id,
+                    tracker.block_ids.copy(),
+                    load_entries,
+                    save_entries,
+                    last >= tracker.prefill_end_tokens // self.block_size,
+                )
+            )
 
     def build_connector_meta(self, output: SchedulerOutput) -> GPUStoreMetadata:
         meta = GPUStoreMetadata()
+        meta.retired = output.finished_req_ids | (output.preempted_req_ids or set())
         resumed = {req.req_id for req in output.scheduled_new_reqs}
-        for req_id in (
-            output.finished_req_ids | (output.preempted_req_ids or set())
-        ) - resumed:
+        for req_id in meta.retired - resumed:
             self._request_trackers.pop(req_id, None)
             self.load_specs.pop(req_id, None)
         for req in output.scheduled_new_reqs:
