@@ -162,9 +162,16 @@ In **GPUStore's Mooncake JSON** set `enable_ssd_offload` (rather than
 adds `rank_0` and must itself own the SSD replicas. Use the direct Store build
 and master settings above. The connector does not populate the SSD as a
 consumer. Whole blocks and layerwise objects have different keys. Each layer
-uses its own vLLM KV allocation. For an exact prompt hit, the worker restores
-the last complete block before forward so the recomputed token cannot race
-with an unaligned range read. Size the context budget for one full block.
+uses its own vLLM KV allocation.
+
+Layerwise direct reads only reuse complete blocks before the final token.
+The scheduler excludes the block containing that token from lookup so that
+SSD writes and KV updates target separate blocks. With 16-token blocks and
+128 tokens on SSD, a 128-token prompt reuses 112 tokens and recomputes 16.
+A 129-token prompt reuses all 128. A 16-token prompt skips SSD lookup.
+All payload reads use per-layer ranges. Size `max_contexts_per_request` for
+one block's slices in a single layer, or for a full block in whole-block mode.
+Each slice must meet the NVMe command alignment requirements above.
 
 To verify with a fresh Store, run
 `tests/v1/kv_connector/mooncake_integration/verify_gpu_store.py` with

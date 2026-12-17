@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise the real GPUStore plan driver with a scripted external Store."""
+"""Exercise GPUStore direct lookup and reads with scripted external services."""
 
 from typing import NamedTuple
 from unittest.mock import Mock, call
@@ -11,6 +11,58 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.direct_read 
     DirectReader,
     DirectReadError,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.layerwise import (
+    pool_scheduler,
+)
+
+from .utils import create_request, create_vllm_config, make_kv_cache_config
+
+
+@pytest.mark.parametrize(
+    ("prompt", "resumed", "local", "probes", "expected"),
+    [
+        (16, False, 0, 0, 0),
+        (128, False, 0, 7, 112),
+        (128, False, 32, 7, 80),
+        (129, False, 0, 8, 128),
+        (128, True, 0, 8, 128),
+    ],
+)
+def test_direct_layerwise_excludes_recomputed_block_from_lookup(
+    prompt, resumed, local, probes, expected
+):
+    pytest.importorskip("mooncake.store")
+    config = create_vllm_config(
+        kv_connector="GPUStoreConnector",
+        kv_connector_extra_config={
+            "backend": "mooncake",
+            "kv_transfer_mode": "tutti_xfer_required",
+            "use_layerwise": True,
+            "enable_lookup": True,
+            "load_async": True,
+        },
+    )
+    cache = make_kv_cache_config(block_size=16)
+    cache.hash_block_size = 16
+    scheduler = pool_scheduler.LayerwiseKVPoolScheduler(
+        config, use_layerwise=True, kv_cache_config=cache
+    )
+    lookup = Mock(closed=False)
+    lookup.lookup_layerwise.side_effect = lambda keys: [True] * len(keys)
+    scheduler.client = lookup
+    request = create_request(num_tokens=prompt)
+    if resumed:
+        request.append_output_token_ids(1)
+
+    assert scheduler.get_num_new_matched_tokens(request, local) == (expected, False)
+    if not probes:
+        assert request.request_id not in scheduler.load_specs
+        lookup.lookup_layerwise.assert_not_called()
+        return
+    assert len(lookup.lookup_layerwise.call_args.args[0]) == probes
+    # Session keys come from pool_hit_tokens, not the scheduler's token delta.
+    spec = scheduler.load_specs[request.request_id]
+    assert spec.pool_hit_tokens == spec.kvpool_cached_tokens == local + expected
 
 
 class Batch(NamedTuple):

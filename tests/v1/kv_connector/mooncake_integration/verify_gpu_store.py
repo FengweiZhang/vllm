@@ -96,29 +96,49 @@ def verify(llm: LLM, direct: bool = False) -> None:
             [{"prompt_token_ids": tokens} for tokens in prompts], params, use_tqdm=False
         )
 
-    # A one-block direct hit leaves no per-layer rows after tail preload.
-    lengths = (137, 128, 16) if direct else (137, 128)
-    for length in lengths:
-        tokens = list(range(1000 + length * 16, 1000 + length * 16 + length))
-        count = min(length - 1, length // 16 * 16)
+    # (prompt length, complete tokens in the pool, expected reused tokens)
+    cases = [(137, 128, 128), (128, 128, 127)]
+    if direct and worker.use_layerwise:
+        cases = [
+            (137, 128, 128),
+            (128, 128, 112),
+            (16, 16, 0),
+            (129, 128, 128),
+            (128, 112, 112),
+        ]
+    elif direct:
+        cases.append((16, 16, 15))
+    for index, (length, available, count) in enumerate(cases):
+        start_id = 1000 + (index + 1) * 256
+        tokens = list(range(start_id, start_id + length))
         cold = generate([tokens])[0]
         assert cold.num_cached_tokens == 0
-        reference = snapshot(tokens, count)
+        # Include the recomputed block even when this request reuses no KV.
+        full_pages = length // 16 * 16
+        reference = snapshot(tokens, full_pages)
         if direct:
-            seed_ssd(tokens)
+            seed_ssd(tokens[:available])
         assert reference and all(t.count_nonzero() for t in reference)
         clear_local()
         start = perf_counter()
         warm = generate([tokens])[0]
         torch.cuda.synchronize()
         warm_ms = (perf_counter() - start) * 1000
-        assert warm.num_cached_tokens == count, warm.num_cached_tokens
+        assert warm.num_cached_tokens == count, (
+            length,
+            available,
+            count,
+            warm.num_cached_tokens,
+        )
         assert warm.outputs[0].token_ids == cold.outputs[0].token_ids
-        for actual, expected in zip(snapshot(tokens, count), reference, strict=True):
+        for actual, expected in zip(
+            snapshot(tokens, full_pages), reference, strict=True
+        ):
             assert torch.equal(actual, expected)
         print(
-            f"length={length} hit={count} layers={len(reference)} "
-            f"warm_generate_ms={warm_ms:.3f} output={warm.outputs[0].token_ids}"
+            f"length={length} available={available} hit={count} "
+            f"layers={len(reference)} warm_generate_ms={warm_ms:.3f} "
+            f"output={warm.outputs[0].token_ids}"
         )
         clear_local()
 

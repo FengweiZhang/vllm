@@ -16,7 +16,6 @@ Two session protocols live here, both ending in the same worker store I/O:
 from __future__ import annotations
 
 from copy import copy
-from itertools import accumulate
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
@@ -127,45 +126,12 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if getattr(worker.m_store, "direct_reader", None) is not None:
             try:
                 worker._check_hybrid_load_errors()
-                self._read_direct_tails(get_key_slots)
             except Exception:
                 worker._layer_load_aborted.set()
                 self.finish_sessions()
                 raise
         for request in requests:
             self._prepare_single_put_session(request)
-
-    def _read_direct_tails(
-        self, slots: list[tuple[ReqMeta, str, int, int | None]]
-    ) -> None:
-        """Read aligned full-hit tails before CUDA writes the logits token.
-
-        The usual per-layer tail slices omit that token and can be shorter
-        than an NVMe command. Each layer has independent resident storage.
-        """
-        worker = self._worker
-        keys, addrs, sizes, offsets = [], [], [], []
-        for request, key, block_id, slot in slots:
-            load = request.load_spec
-            if (
-                load is None
-                or slot is None
-                or load.pool_hit_tokens != load.kvpool_cached_tokens + 1
-                or (slot + 1) * worker.block_size != load.pool_hit_tokens
-            ):
-                continue
-            ptrs, lengths, _ = worker.token_database.prepare_value(
-                0, worker.block_size, [block_id]
-            )
-            keys.append(key)
-            addrs.append(ptrs)
-            sizes.append(lengths)
-            offsets.append(list(accumulate(lengths[:-1], initial=0)))
-            request.transfer.load_block_keys[slot] = None
-        if keys:
-            results = worker.m_store.batch_copy_get(keys, addrs, sizes, offsets)
-            if results != [sum(row) for row in sizes]:
-                raise RuntimeError(f"Direct SSD tail read failed: {results}")
 
     def _prepare_single_put_session(self, request: ReqMeta) -> None:
         worker = self._worker

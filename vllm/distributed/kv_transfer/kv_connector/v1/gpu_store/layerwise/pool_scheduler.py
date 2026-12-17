@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
 from collections.abc import Sequence
 from itertools import count
@@ -401,6 +402,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 request, "skip_reading_external_kv", False
             ):
                 return None
+            if self.direct_mode:
+                # Exclude the logits token before rounding down and probing. The
+                # worker opens sessions for the full prefix reported by lookup.
+                prompt_token_len = min(prompt_token_len, max(request.num_tokens - 1, 0))
             # Layerwise KDA needs a checkpoint before the final prompt token.
             if self.layerwise_offload or (
                 not self.use_eagle

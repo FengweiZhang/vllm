@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
 import threading
@@ -577,7 +578,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     if self.use_block_key_layerwise
                     else 0,
                     tail_ranges=self._cuda_tail_ranges(group_id)
-                    if self.use_block_key_layerwise
+                    if self.use_block_key_layerwise and not self.direct_mode
                     else None,
                 )
             )
