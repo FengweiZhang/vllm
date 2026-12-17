@@ -3,19 +3,23 @@
 """Run once per mode with a fresh CUDA-capable Mooncake Store and one GPU."""
 
 import argparse
+import ctypes
 import os
-from time import perf_counter
+from time import monotonic, perf_counter, sleep
 
 import torch
 
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer import get_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.pool_keys import (
+    block_hash_to_str,
+)
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_utils import hash_block_tokens
 
 
-def verify(llm: LLM) -> None:
+def verify(llm: LLM, direct: bool = False) -> None:
     worker = get_kv_transfer_group().connector_worker
     core = llm.llm_engine.engine_core.engine_core
     pool = core.scheduler.kv_cache_manager.block_pool
@@ -25,13 +29,60 @@ def verify(llm: LLM) -> None:
     params = SamplingParams(temperature=0, max_tokens=8, detokenize=False)
     caches = core.model_executor.driver_worker.worker.model_runner.kv_caches
 
-    def snapshot(tokens: list[int], count: int) -> list[torch.Tensor]:
+    def blocks(tokens: list[int], count: int):
         parent = None
-        ids = []
+        ids, hashes = [], []
         for start in range(0, count, 16):
             parent = hash_block_tokens(hash_fn, parent, tokens[start : start + 16])
             ids.append(pool.get_cached_block(parent, [0])[0].block_id)
+            hashes.append(parent)
+        return ids, hashes
+
+    def snapshot(tokens: list[int], count: int) -> list[torch.Tensor]:
+        ids, _ = blocks(tokens, count)
         return [cache[ids].cpu().view(torch.uint8) for cache in caches]
+
+    def seed_ssd(tokens: list[int]) -> None:
+        # Only fixture setup and verification use host copies. A consumer never
+        # writes KV, and the local SSD replica must belong to this very Store.
+        store = worker.m_store.store
+        assert worker.m_store.direct_reader is not None
+        count = len(tokens) // 16 * 16
+        ids, hashes = blocks(tokens, count)
+        db = worker.token_database
+        if worker.use_layerwise:
+            keys = [
+                worker._make_layerwise_full_key(0, block_hash_to_str(h)) for h in hashes
+            ]
+        else:
+            keys = [key for _, _, key, _ in db.process_token_key_strings(count, hashes)]
+        assert len(keys) == len(ids)
+        cuda = ctypes.CDLL("libcudart.so")
+        torch.cuda.synchronize()
+        existing = store.batch_probe_local_ssd(keys)
+        for block_id, key, present in zip(ids, keys, existing, strict=True):
+            if present == 1:
+                continue
+            ptrs, sizes, _ = db.prepare_value(0, 16, [block_id])
+            value = ctypes.create_string_buffer(sum(sizes))
+            offset = 0
+            for ptr, size in zip(ptrs, sizes, strict=True):
+                rc = cuda.cudaMemcpy(
+                    ctypes.byref(value, offset),
+                    ctypes.c_void_p(ptr),
+                    ctypes.c_size_t(size),
+                    2,
+                )
+                if rc:
+                    raise RuntimeError(f"cudaMemcpy failed with {rc}")
+                offset += size
+            if store.put(key, value.raw) != 0:
+                raise RuntimeError(f"Failed to seed {key}")
+        deadline = monotonic() + 30
+        while store.batch_probe_local_ssd(keys) != [1] * len(keys):
+            if monotonic() >= deadline:
+                raise TimeoutError("Waiting for eligible local SSD replicas")
+            sleep(0.1)
 
     def clear_local() -> None:
         worker.wait_for_previous_save()
@@ -45,12 +96,16 @@ def verify(llm: LLM) -> None:
             [{"prompt_token_ids": tokens} for tokens in prompts], params, use_tqdm=False
         )
 
-    for length in (137, 128):
+    # A one-block direct hit leaves no per-layer rows after tail preload.
+    lengths = (137, 128, 16) if direct else (137, 128)
+    for length in lengths:
         tokens = list(range(1000 + length * 16, 1000 + length * 16 + length))
         count = min(length - 1, length // 16 * 16)
         cold = generate([tokens])[0]
         assert cold.num_cached_tokens == 0
         reference = snapshot(tokens, count)
+        if direct:
+            seed_ssd(tokens)
         assert reference and all(t.count_nonzero() for t in reference)
         clear_local()
         start = perf_counter()
@@ -71,15 +126,23 @@ def verify(llm: LLM) -> None:
     prefix = list(range(1000, 1064))
     seed = generate([prefix + [29]])[0]
     assert seed.num_cached_tokens == 0
+    if direct:
+        seed_ssd(prefix)
     clear_local()
     prompts = [prefix + [i] * 81 for i in (27, 28)]
     outputs = generate(prompts)
     assert [o.num_cached_tokens for o in outputs] == [64, 64]
+    references = [snapshot(prompt, 144) for prompt in prompts]
+    if direct:
+        for prompt in prompts:
+            seed_ssd(prompt)
     clear_local()
-    for prompt, output in zip(prompts, outputs, strict=True):
+    for prompt, output, expected in zip(prompts, outputs, references, strict=True):
         restored = generate([prompt])[0]
         assert restored.num_cached_tokens == 144, restored.num_cached_tokens
         assert restored.outputs[0].token_ids == output.outputs[0].token_ids
+        for actual, original in zip(snapshot(prompt, 144), expected, strict=True):
+            assert torch.equal(actual, original)
         clear_local()
     print("Shared prefix and chunked prefill passed")
 
@@ -91,7 +154,24 @@ def main():
     modes.add_argument("--layerwise", action="store_true")
     modes.add_argument("--load-async", action="store_true")
     parser.add_argument("--prefetch-layers", type=int, default=2)
+    parser.add_argument("--runtime", help="Use a local tutti-xfer runtime YAML")
+    parser.add_argument("--initiator", choices=("cpu", "gpu"), default="gpu")
     args = parser.parse_args()
+    extra = {
+        "use_layerwise": args.layerwise,
+        "load_async": args.load_async,
+        "layerwise_prefetch_layers": args.prefetch_layers,
+    }
+    if args.runtime:
+        extra.update(
+            backend="mooncake",
+            enable_lookup=True,
+            load_async=True,
+            save_decode_cache=False,
+            kv_transfer_mode="tutti_xfer_required",
+            tutti_xfer_config_path=args.runtime,
+            tutti_xfer_initiator=args.initiator,
+        )
     if (
         os.getenv("VLLM_ENABLE_V1_MULTIPROCESSING") != "0"
         or os.getenv("VLLM_BATCH_INVARIANT") != "1"
@@ -113,16 +193,12 @@ def main():
         seed=42,
         kv_transfer_config=KVTransferConfig(
             kv_connector="GPUStoreConnector",
-            kv_role="kv_both",
-            kv_connector_extra_config={
-                "use_layerwise": args.layerwise,
-                "load_async": args.load_async,
-                "layerwise_prefetch_layers": args.prefetch_layers,
-            },
+            kv_role="kv_consumer" if args.runtime else "kv_both",
+            kv_connector_extra_config=extra,
         ),
     )
     try:
-        verify(llm)
+        verify(llm, direct=bool(args.runtime))
     finally:
         llm.llm_engine.engine_core.shutdown()
 

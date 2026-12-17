@@ -32,6 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.hisparse.layout impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.lookup_key import (
     LookupKeyServer,
+    uses_tutti_xfer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     AscendStoreKVConnectorWorkerMetadata,
@@ -65,6 +66,8 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_backing_bytes,
+    get_layerwise_reuse_layout,
     has_shared_kv_sources,
 )
 from .layerwise.pool_scheduler import (
@@ -81,6 +84,54 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.shared_transfer import (
         SharedPoolTransfer,
     )
+
+
+def _validate_tutti_xfer_config(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig | None
+) -> None:
+    transfer = vllm_config.kv_transfer_config
+    assert transfer is not None
+    extra = transfer.kv_connector_extra_config
+    if str(extra.get("backend", "mooncake")).lower() != "mooncake":
+        raise ValueError("tutti_xfer_required requires backend=mooncake")
+    if (
+        transfer.kv_role != "kv_consumer"
+        or extra.get("enable_lookup") is not True
+        or extra.get("load_async") is not True
+        or extra.get("save_decode_cache", False) is not False
+    ):
+        raise ValueError(
+            "tutti_xfer_required requires kv_consumer with enable_lookup=true, "
+            "load_async=true and save_decode_cache=false"
+        )
+    if extra.get("tutti_xfer_initiator") not in ("cpu", "gpu"):
+        raise ValueError("tutti_xfer_initiator must be 'cpu' or 'gpu'")
+    runtime = extra.get("tutti_xfer_config_path")
+    if not isinstance(runtime, str) or not runtime.strip():
+        raise ValueError("tutti_xfer_config_path must specify a runtime YAML file")
+    if extra.get("enable_ssd_prefetch") or extra.get("promotion_on_hit"):
+        raise ValueError("tutti_xfer_required does not support SSD promotion")
+    if (
+        "store_tp_size" in extra
+        or get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        or get_layerwise_reuse_layout(kv_cache_config) is not None
+    ):
+        raise ValueError("tutti_xfer_required does not support shared KV buffers")
+    if kv_cache_config is not None and len(kv_cache_config.kv_cache_groups) > 1:
+        raise ValueError("tutti_xfer_required supports a single KV cache group")
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel, "decode_context_parallel_size", 1) != 1
+        or any(
+            extra.get(f"prefill_{axis}_size", 1) not in (1, "1")
+            for axis in ("tp", "pp", "pcp", "dcp")
+        )
+    ):
+        raise ValueError("tutti_xfer_required requires TP=PP=DP=PCP=DCP=1")
 
 
 def create_kv_pool_scheduler(
@@ -192,6 +243,7 @@ class AscendStoreKVEvents(KVConnectorKVEvents):
 
 class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
     shared_pool_enabled = False
+    direct_mode = False
 
     @classmethod
     def supports_lookahead_block_hashes(
@@ -231,6 +283,9 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         if "consumer_is_to_load" in extra_config:
             raise ValueError("consumer_is_to_load has been replaced by enable_lookup")
+        self.direct_mode = uses_tutti_xfer(extra_config)
+        if self.direct_mode:
+            _validate_tutti_xfer_config(vllm_config, kv_cache_config)
         self.shared_pool_enabled = "store_tp_size" in extra_config
         if self.shared_pool_enabled:
             # Import only for the opt-in format; legacy paths do not acquire a
@@ -340,9 +395,15 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
             assert self.connector_worker is not None
             if (
-                not self.use_layerwise or self.shared_pool_enabled
+                not self.use_layerwise or self.shared_pool_enabled or self.direct_mode
             ) and vllm_config.parallel_config.rank == 0:
-                self.lookup_server = LookupKeyServer(self.connector_worker, vllm_config)
+                try:
+                    self.lookup_server = LookupKeyServer(
+                        self.connector_worker, vllm_config
+                    )
+                except Exception:
+                    self.connector_worker.shutdown()
+                    raise
 
     def configure_dspark_prefix_cache(self, vllm_config: VllmConfig) -> bool:
         """Opt the SFA DSpark producer into joint external prefix reuse.
@@ -409,7 +470,8 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     if client is not None:
                         client.close()
                 finally:
-                    self.connector_scheduler.store_scheduler.close()
+                    if self.connector_scheduler.store_scheduler is not None:
+                        self.connector_scheduler.store_scheduler.close()
         finally:
             if hasattr(self, "lookup_server"):
                 self.lookup_server.close()
@@ -538,10 +600,21 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
-        self.connector_worker.register_kv_caches(kv_caches)
+        try:
+            self.connector_worker.register_kv_caches(kv_caches)
+        except Exception:
+            if self.direct_mode:
+                self.shutdown()
+            raise
 
     def unregister_kv_caches(self) -> None:
         assert self.connector_worker is not None
+        if self.direct_mode:
+            receiver = self.connector_worker.kv_recv_thread
+            if receiver is not None and receiver.request_queue.unfinished_tasks:
+                raise RuntimeError(
+                    "Cannot unregister KV caches during tutti-xfer reads"
+                )
         self.connector_worker.m_store.unregister_kv_caches()
 
     def restore_kv_caches(self) -> None:
@@ -812,6 +885,9 @@ class GPUStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         if self.backend_name != "mooncake":
             return None
+        if self.direct_mode:
+            logger.error("tutti_xfer_required cannot reset the read-only Store.")
+            return False
         if self.use_layerwise:
             logger.error(
                 "GPUStoreConnector reset_cache does not support Mooncake layerwise."

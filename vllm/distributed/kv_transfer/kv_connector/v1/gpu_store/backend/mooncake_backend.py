@@ -4,6 +4,7 @@ import functools
 import json
 import os
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 from weakref import WeakValueDictionary
@@ -41,6 +42,7 @@ from vllm.utils.network_utils import get_ip
 from ..backend.layerwise_keys import (
     LayerwiseKeyBuilder,
 )
+from .direct_read import DirectReader, DirectReadError
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 1073741824  # 1.0 GiB
 DEFAULT_LOCAL_BUFFER_SIZE = 1073741824  # 1.0 GiB
@@ -296,9 +298,30 @@ def _ssd_setup_kwargs(config: "MooncakeStoreConfig") -> dict[str, object]:
     return kwargs
 
 
+def _direct_setup_options(
+    config: "MooncakeStoreConfig", extra: dict[str, Any]
+) -> dict[str, Any]:
+    if extra.get("kv_transfer_mode") != "tutti_xfer_required":
+        return {}
+    if config.enable_ssd_prefetch:
+        raise ValueError("tutti-xfer is incompatible with SSD prefetch")
+    if not config.enable_ssd_offload:
+        raise ValueError(
+            "tutti-xfer requires enable_ssd_offload=true in the Store JSON"
+        )
+    return {
+        "enable_ssd_offload": True,
+        "ssd_offload_path": config.ssd_offload_path,
+        "kv_transfer_mode": extra["kv_transfer_mode"],
+        "tutti_xfer_config_path": extra["tutti_xfer_config_path"],
+        "tutti_xfer_initiator": extra["tutti_xfer_initiator"],
+    }
+
+
 class MooncakeBackend(Backend):
     layerwise_data_plane: str | None = "block_key"
     LAYERWISE_SEND_FENCE_BACKLOG = 8
+    direct_reader: DirectReader | None = None
 
     @classmethod
     def bind_layerwise_keys(
@@ -446,27 +469,48 @@ class MooncakeBackend(Backend):
         self._device_regions: dict[int, int] = {}
         self._released_regions: set[int] = set()
         self.local_seg: str | None = None
+        self._direct_options = (
+            _direct_setup_options(self.config, extra_config or {})
+            if contribute_memory
+            else {}
+        )
+        self._active_direct_reads = 0
         self._configure_transfer_engine(extra_config)
         self.device_id = torch.cuda.current_device() if contribute_memory else None
         self._lazy_init = lazy_init and self._use_fabric_mem
         self._contribute_memory = contribute_memory
         self._store_initialized = False
-        self._store_init_lock = threading.Lock()
+        self._store_init_lock = threading.RLock()
         self._prefetch_conf = SsdPrefetchConf.disabled()
 
         if not self._lazy_init:
-            self.store = self._setup_store()
-            self._store_initialized = True
+            self._initialize_store()
+
+    def _initialize_store(self) -> None:
+        self.store = self._setup_store()
+        if self._direct_options:
+            initiator = self._direct_options["tutti_xfer_initiator"]
+            try:
+                self.direct_reader = DirectReader(self.store, initiator)
+            except Exception:
+                self.close()
+                raise
+        self._store_initialized = True
 
     def close(self) -> None:
         """Release the store's engine reference after its transfer threads exit."""
         with self._store_init_lock:
             if self.store is not None:
-                if self._shared_te is not None:
+                # If completion is uncertain, only Store.close can drain the
+                # retained handles and safely unregister the associated regions.
+                if self._shared_te is not None or (
+                    self.direct_reader is not None and self.direct_reader.can_unregister
+                ):
                     self.unregister_kv_caches()
                 result = self.store.close()
                 if result not in (None, 0):
                     raise RuntimeError(f"Mooncake store close failed: {result}")
+                self.direct_reader = None
                 self.store = None
                 self._shared_te = None
                 self._device_regions.clear()
@@ -478,7 +522,8 @@ class MooncakeBackend(Backend):
         if extra_config and extra_config.get("qos_priority") is not None:
             raise ValueError("qos_priority requires the Ascend HIXL transport")
         self._use_fabric_mem = False
-        self._use_store_independent_te = False
+        # Direct KV registrations belong to the Store's Runtime, not the shared TE.
+        self._use_store_independent_te = bool(self._direct_options)
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -492,8 +537,7 @@ class MooncakeBackend(Backend):
                 "Initializing Mooncake store. metadata_server=%s",
                 self.config.metadata_server,
             )
-            self.store = self._setup_store()
-            self._store_initialized = True
+            self._initialize_store()
 
     def _setup_store(self):
         try:
@@ -508,13 +552,16 @@ class MooncakeBackend(Backend):
         self.set_device()
         store = MooncakeDistributedStore()
         local_hostname = get_ip()
-        # Resolve prefetch once; everything below reads self._prefetch_conf.
-        self._prefetch_conf = _resolve_ssd_prefetch(
-            self.config, self._contribute_memory
-        )
-        # Scheduler-only clients must not register SSD storage with Mooncake,
-        # which would inflate the active client count and reported SSD usage.
-        ssd_kwargs = _ssd_setup_kwargs(self.config) if self._contribute_memory else {}
+        if self._direct_options:
+            ssd_kwargs = self._direct_options.copy()
+        else:
+            self._prefetch_conf = _resolve_ssd_prefetch(
+                self.config, self._contribute_memory
+            )
+            # Scheduler-only clients must not register SSD storage with Mooncake.
+            ssd_kwargs = (
+                _ssd_setup_kwargs(self.config) if self._contribute_memory else {}
+            )
         # Each rank that contributes memory to the pool uses its own SSD
         # directory to avoid bucket file collisions. Key by the globally unique
         # rank so that DP/TP/PP/CP replicas never share a directory (dense and
@@ -669,9 +716,19 @@ class MooncakeBackend(Backend):
         if any(buffer.memory_location is MemoryLocation.HOST for buffer in buffers):
             raise ValueError("Mooncake does not support Host pool buffers")
         ptrs, sizes = buffer_arrays(buffers)
+        with self._store_init_lock:
+            try:
+                self._register_regions(zip(ptrs, sizes, strict=True))
+            except Exception:
+                if self.direct_reader is not None:
+                    # A partially registered set cannot serve direct KV loads.
+                    self.close()
+                raise
+
+    def _register_regions(self, regions: Iterable[tuple[int, int]]) -> None:
         assert self.store is not None
         registrar = self._shared_te or self.store
-        for ptr, size in zip(ptrs, sizes, strict=True):
+        for ptr, size in regions:
             if ptr in self._device_regions and ptr not in self._released_regions:
                 if self._device_regions[ptr] != size:
                     raise ValueError(f"Conflicting Mooncake region sizes at {ptr:#x}")
@@ -685,28 +742,45 @@ class MooncakeBackend(Backend):
             self._released_regions.discard(ptr)
 
     def unregister_kv_caches(self) -> None:
-        for ptr in self._device_regions:
-            if ptr in self._released_regions:
-                continue
-            assert self.store is not None
-            ret = (self._shared_te or self.store).unregister_buffer(ptr)
-            if ret != 0:
-                raise RuntimeError(
-                    f"Mooncake unregister_buffer failed for {ptr:#x} with code {ret}"
-                )
-            self._released_regions.add(ptr)
+        with self._store_init_lock:
+            if self._active_direct_reads or (
+                self.direct_reader is not None and not self.direct_reader.can_unregister
+            ):
+                raise RuntimeError("Cannot unregister KV caches during a direct read")
+            for ptr in self._device_regions:
+                if ptr in self._released_regions:
+                    continue
+                assert self.store is not None
+                ret = (self._shared_te or self.store).unregister_buffer(ptr)
+                if ret != 0:
+                    raise RuntimeError(
+                        f"Mooncake unregister_buffer failed for {ptr:#x}: {ret}"
+                    )
+                self._released_regions.add(ptr)
 
     def restore_kv_caches(self) -> None:
-        for ptr, size in self._device_regions.items():
-            if ptr not in self._released_regions:
-                continue
-            assert self.store is not None
-            ret = (self._shared_te or self.store).register_buffer(ptr, size)
-            if ret != 0:
-                raise RuntimeError(
-                    f"Mooncake register_buffer failed for {ptr:#x} with code {ret}"
-                )
-            self._released_regions.remove(ptr)
+        with self._store_init_lock:
+            if self._released_regions:
+                self._register_regions(self._device_regions.items())
+
+    def _direct_get(
+        self,
+        keys: list[str],
+        addrs: list[list[int]],
+        sizes: list[list[int]],
+        src_offsets: list[list[int]] | None = None,
+    ) -> list[int]:
+        # Protect the gaps between planned batches without blocking owner lookups.
+        with self._store_init_lock:
+            reader = self.direct_reader
+            if reader is None or self._released_regions:
+                raise RuntimeError("Direct KV buffers are unavailable")
+            self._active_direct_reads += 1
+        try:
+            return reader.read(keys, addrs, sizes, src_offsets)
+        finally:
+            with self._store_init_lock:
+                self._active_direct_reads -= 1
 
     def exists(self, keys: list[str]) -> list[int]:
         if self._lazy_init and not self._store_initialized:
@@ -719,6 +793,12 @@ class MooncakeBackend(Backend):
         with self._store_init_lock:
             if self.store is None:
                 return [0] * len(keys)
+            if self.direct_reader is not None:
+                return require_aligned_batch_results(
+                    "batch_is_exist_local_ssd",
+                    keys,
+                    self.store.batch_is_exist_local_ssd(keys),
+                )
             if self._prefetch_conf.enabled and self._prefetch_conf.options is not None:
                 return self.store.batch_is_exist(keys, self._prefetch_conf.options)
             return self.store.batch_is_exist(keys)
@@ -817,6 +897,8 @@ class MooncakeBackend(Backend):
         all_sizes: list[list[int]],
         all_src_offsets: list[list[int]],
     ) -> list[int]:
+        if self.direct_reader is not None:
+            return self._direct_get(keys, all_buffers, all_sizes, all_src_offsets)
         return self._call_layerwise_batch(
             "batch_get_into_multi_buffer_ranges",
             keys,
@@ -915,8 +997,11 @@ class MooncakeBackend(Backend):
         )
         try:
             _emit_whole_key_debug_event("get", len(keys))
-            res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
-            res_list = list(res)
+            if self.direct_reader is not None:
+                res_list = self._direct_get(keys, addrs, sizes)
+            else:
+                res = self.store.batch_get_into_multi_buffers(keys, addrs, sizes)
+                res_list = list(res)
             failed_codes = [int(value) for value in res_list if value < 0]
             failed_count = len(failed_codes)
             error_codes = sorted(set(failed_codes))
@@ -935,6 +1020,8 @@ class MooncakeBackend(Backend):
                 if value > 0:
                     res_list[i] = 0
             return res_list
+        except DirectReadError:
+            raise
         except Exception as e:
             logger.error(
                 "Failed to get %d keys out of %d. type=%s, error=%s. Check store "

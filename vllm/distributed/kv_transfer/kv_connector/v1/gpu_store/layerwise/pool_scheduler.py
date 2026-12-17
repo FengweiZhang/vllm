@@ -88,6 +88,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             if getattr(vllm_config, "additional_config", None)
             else 1
         )
+        # Core must run the forward pass even for asynchronous direct IO:
+        # attention hooks submit and wait for layers, not a whole-request ACK.
         self.load_async = False
         self.layerwise_offload = (
             self.use_layerwise
@@ -681,7 +683,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        if getattr(self, "use_scheduler_lookup", False):
+        if self.direct_mode:
+            # Preserve the block-key namespace and coordinator's group masks.
+            readable = self._lookup_client().lookup_layerwise(all_keys)
+        elif getattr(self, "use_scheduler_lookup", False):
             # Probe committed keys here and resolve the leased addresses once when
             # building the step.
             existence_statuses = self.store_scheduler.exists(all_keys)

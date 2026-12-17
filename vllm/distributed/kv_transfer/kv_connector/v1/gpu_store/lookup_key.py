@@ -45,9 +45,14 @@ if TYPE_CHECKING:
 # Request token counts are unsigned 32-bit values.
 _LOOKUP_INT_BYTES_LEN = 4
 SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
+LAYERWISE_EXISTS_MSG = b"gpu_store_layerwise_exists"
 
 
 DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
+
+
+def uses_tutti_xfer(extra_config: dict) -> bool:
+    return extra_config.get("kv_transfer_mode") == "tutti_xfer_required"
 
 
 def validate_shared_groups(description, group_count):
@@ -109,6 +114,9 @@ def get_zmq_rpc_path_lookup(vllm_config: VllmConfig) -> str:
 
 class LookupKeyClient:
     def __init__(self, vllm_config: VllmConfig):
+        self.direct_mode = uses_tutti_xfer(
+            vllm_config.kv_transfer_config.kv_connector_extra_config
+        )
         self.encoder = MsgpackEncoder()
         self.decoder = MsgpackDecoder(tuple[int, tuple[TailKeyBoundary, ...]])
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
@@ -120,7 +128,32 @@ class LookupKeyClient:
             bind=False,
         )
         self.socket.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
+        if self.direct_mode:
+            self.socket.setsockopt(zmq.SNDTIMEO, 1000)
         self._closed = False
+
+    def _lookup_rpc(self, frames) -> list[bytes]:
+        try:
+            self.socket.send_multipart(frames, copy=False)
+            response = self.socket.recv_multipart()
+        except zmq.ZMQError:
+            self.close()
+            raise
+        if self.direct_mode and response == [RESP_ERR]:
+            raise RuntimeError("Worker failed to query the local SSD Store")
+        return response
+
+    def lookup_layerwise(self, keys: list[str]) -> list[bool]:
+        """Query the worker's SSD replica for each physical block key."""
+        response = self._lookup_rpc([LAYERWISE_EXISTS_MSG, *self.encoder.encode(keys)])
+        if (
+            len(response) != 2
+            or response[0] != RESP_OK
+            or len(response[1]) != len(keys)
+            or any(value not in (0, 1) for value in response[1])
+        ):
+            raise RuntimeError("Invalid layerwise SSD lookup response")
+        return list(map(bool, response[1]))
 
     def lookup(
         self,
@@ -149,11 +182,11 @@ class LookupKeyClient:
             *hash_frames,
         ]
         try:
-            self.socket.send_multipart(all_frames, copy=False)
-            resp = self.socket.recv_multipart()
+            resp = self._lookup_rpc(all_frames)
         except zmq.ZMQError:  # type: ignore[attr-defined]
+            if self.direct_mode:
+                raise
             logger.exception("KV pool lookup failed; reporting 0 hit tokens")
-            self.close()
             return StoreLookupResult(0)
 
         hit_length, boundaries = self.decoder.decode(resp)
@@ -262,6 +295,14 @@ class LookupKeyServer:
                             response = self.encoder.encode(
                                 (result.hit_length, result.tail_key_boundaries)
                             )
+                        elif (
+                            msg_type == LAYERWISE_EXISTS_MSG
+                            and self.pool_worker.direct_mode
+                            and self.pool_worker.use_layerwise
+                        ):
+                            keys = self.decoder.decode(all_frames[1:])
+                            states = self.pool_worker.lookup_exists(keys)
+                            response = [RESP_OK, bytes(states)]
                         elif msg_type == DESCRIBE_SHARED_GROUPS_MSG:
                             shared = self.pool_worker.shared_pool
                             if shared is None:

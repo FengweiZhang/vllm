@@ -22,6 +22,9 @@ from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend import (
     backend_map,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import (
+    require_aligned_batch_results,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.buffer import (
     DEVICE_BUFFER_ALIGNMENT,
     BufferDescriptor,
@@ -61,6 +64,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.kv_transfer import (
     KVCacheStoreSendingThread,
     KVTransferThread,
     record_failed_blocks,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.lookup_key import (
+    uses_tutti_xfer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     AscendConnectorMetadata,
@@ -108,6 +114,7 @@ class BaseKVPoolWorker(ABC):
     """Common cache registration, metadata, lookup, and lifecycle for pool workers."""
 
     shared_pool = None
+    direct_mode = False
 
     def __init__(
         self,
@@ -242,6 +249,7 @@ class BaseKVPoolWorker(ABC):
         self, vllm_config, extra_config, use_layerwise, kv_cache_config
     ) -> None:
         self._extra_config = extra_config
+        self.direct_mode = uses_tutti_xfer(extra_config)
         self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.load_async = extra_config.get("load_async", False)
@@ -557,9 +565,13 @@ class BaseKVPoolWorker(ABC):
             return
         if self.shared_pool is not None:
             self.shared_pool.close()
-        self._stop_transfer_threads()
-        self.m_store.close()
-        self._closed = True
+        try:
+            if self.direct_mode and self.kv_recv_thread is not None:
+                self.kv_recv_thread.drain()
+        finally:
+            self._stop_transfer_threads()
+            self.m_store.close()
+            self._closed = True
 
     def _build_cache_coordinator(self) -> AscendStoreCoordinator | None:
         if self.kv_cache_config is None or not self.use_hybrid:
@@ -872,6 +884,11 @@ class BaseKVPoolWorker(ABC):
         address: int,
         size: int,
     ) -> None:
+        if self.direct_mode:
+            owner = cache.untyped_storage()
+            base = owner.data_ptr()
+            regions[base] = (base, base + owner.nbytes())
+            return
         start, end = address, address + size
         alignment = getattr(type(self.m_store), "direct_registration_alignment", None)
         if self._transfer_layout is not None and isinstance(alignment, int):
@@ -1233,6 +1250,13 @@ class BaseKVPoolWorker(ABC):
         if self.kv_recv_thread is not None:
             if self.load_async and not self.use_layerwise:
                 assert isinstance(self.kv_recv_thread, KVCacheStoreRecvingThread)
+                if (
+                    self.direct_mode
+                    and self.kv_recv_thread.request_queue.unfinished_tasks
+                ):
+                    # A busy single-process engine can otherwise starve the
+                    # receiver of the GIL until the SSD lease expires.
+                    time.sleep(0)
                 done_recving, failed = (
                     self.kv_recv_thread.get_and_clear_receive_results(
                         meta.loading_req_ids, meta.preempted_req_ids
@@ -1269,6 +1293,8 @@ class BaseKVPoolWorker(ABC):
         Join first so a put already on the send thread cannot land after
         ``remove_all`` and repopulate the pool with the previous weights.
         """
+        if self.direct_mode:
+            raise RuntimeError("Cannot clear a read-only tutti-xfer Store")
         if self.shared_pool is not None:
             raise RuntimeError(
                 "Shared pool reset requires a new cache_prefix; global deletion is "
@@ -1277,6 +1303,14 @@ class BaseKVPoolWorker(ABC):
         if self.kv_send_thread is not None:
             self.kv_send_thread.request_queue.join()
         self.m_store.remove_all()
+
+    def lookup_exists(self, keys: list[str]) -> list[int]:
+        states = self.m_store.exists(keys)
+        if self.direct_mode:
+            states = require_aligned_batch_results("local SSD lookup", keys, states)
+            if any(state not in (0, 1) for state in states):
+                raise RuntimeError("Local SSD lookup returned invalid states")
+        return states
 
     def lookup(
         self,
@@ -1313,7 +1347,7 @@ class BaseKVPoolWorker(ABC):
                     hits.append(0)
                     continue
 
-                res = self.m_store.exists(keys)  # type: ignore[assignment]
+                res = self.lookup_exists(keys)
 
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1456,7 +1490,7 @@ class BaseKVPoolWorker(ABC):
         """Yield a candidate's index when all of its rank keys exist."""
         if not keys:
             return
-        values = self.m_store.exists(keys)
+        values = self.lookup_exists(keys)
         if values is None or len(values) != len(keys):
             raise ValueError("Incomplete Store existence response")
         offset = 0
@@ -1643,7 +1677,7 @@ class BaseKVPoolWorker(ABC):
 
                 multi_tp_keys = self._expand_lookup_keys_by_rank(keys, group_id)
                 num_ranks = len(multi_tp_keys) // len(keys)
-                res = self.m_store.exists(multi_tp_keys)  # type: ignore[assignment]
+                res = self.lookup_exists(multi_tp_keys)
                 num_block = len(keys)
                 if use_layerwise:
                     res = self.check_all_layers_exists(
@@ -1701,6 +1735,8 @@ class BaseKVPoolWorker(ABC):
                     token_len,
                 )
         except Exception as e:
+            if self.direct_mode:
+                raise
             logger.error(
                 "Remote connection failed in lookup. type=%s, error=%s. Check "
                 "network and remote store.",

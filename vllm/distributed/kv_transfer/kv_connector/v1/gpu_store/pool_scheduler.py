@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.hisparse.layout impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.lookup_key import (
     LookupKeyClient,
+    uses_tutti_xfer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import (
     AscendConnectorMetadata,
@@ -83,6 +84,7 @@ class BaseKVPoolScheduler(ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
 
     shared_pool_enabled = False
+    direct_mode = False
     shared_mtp_lookahead: int | None = None
 
     def __init__(
@@ -248,8 +250,12 @@ class BaseKVPoolScheduler(ABC):
 
         if backend_class is None:
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
-        self.store_scheduler = backend_class.create_scheduler_client(
-            vllm_config.parallel_config
+        # Only the worker owns the local SSD index and can grant direct reads.
+        self.direct_mode = uses_tutti_xfer(extra_config)
+        self.store_scheduler = (
+            None
+            if self.direct_mode
+            else backend_class.create_scheduler_client(vllm_config.parallel_config)
         )
 
         model_config = vllm_config.model_config
@@ -382,7 +388,9 @@ class BaseKVPoolScheduler(ABC):
         # A waiting request can be looked up again before it is admitted.
         # Never retain a load plan from an earlier hit across a miss/early return.
         self.load_specs.pop(request.request_id, None)
-        if not self.enable_lookup:
+        if not self.enable_lookup or (
+            self.direct_mode and getattr(request, "skip_reading_external_kv", False)
+        ):
             return 0, False
 
         # Core passes the candidate load start and owns local-tail arbitration:
@@ -1071,6 +1079,11 @@ class BaseKVPoolScheduler(ABC):
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
 
+    def _lookup_client(self) -> LookupKeyClient:
+        if self.client is None or self.client.closed:
+            self.client = LookupKeyClient(self.vllm_config)
+        return self.client
+
     def reset_store(self) -> bool:
         """Drain the send queue and ``remove_all`` when no in-flight blocks are held."""
         stale_ids = bool(self._async_loading_req_ids)
@@ -1122,8 +1135,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        if connector_output.failed_recving and has_hisparse_cache_layout(
-            self.kv_cache_config
+        if connector_output.failed_recving and (
+            self.direct_mode or has_hisparse_cache_layout(self.kv_cache_config)
         ):
             for request_id in (
                 self._async_loading_req_ids & connector_output.failed_recving
@@ -1335,14 +1348,12 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             or num_computed_tokens >= token_len
         ):
             return None
-        if self.client is None or self.client.closed:
-            self.client = LookupKeyClient(self.vllm_config)
         kwargs = {}
         if self.shared_mtp_lookahead is not None:
             kwargs["draft_suffixes"] = draft_key_suffixes(
                 request, self.hash_block_size, self.shared_mtp_lookahead
             )
-        return self.client.lookup(
+        return self._lookup_client().lookup(
             token_len,
             request.block_hashes,
             self.kv_cache_group_ids,

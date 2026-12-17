@@ -144,6 +144,35 @@ VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_BATCH_INVARIANT=1 \
   --runtime /etc/mooncake/tutti-xfer.yaml --initiator gpu
 ```
 
+### GPUStoreConnector direct SSD reads
+
+`GPUStoreConnector` supports whole-block and layerwise reads on one CUDA GPU
+with a single KV group. The default without `kv_transfer_mode` is the ordinary
+Store path. To enable direct reads, use the consumer configuration above with
+`kv_connector` set to `GPUStoreConnector`. In `kv_connector_extra_config` set
+`backend` to `mooncake`, `save_decode_cache` to `false`, and `use_layerwise`
+to `true` for layerwise reads (`false` for whole blocks). Keep `enable_lookup`
+and `load_async` enabled and explicitly select `tutti_xfer_initiator` and
+`tutti_xfer_config_path`. For layerwise reads, `layerwise_prefetch_layers`
+controls lookahead (default 2). Attention waits for the current layer.
+
+In **GPUStore's Mooncake JSON** set `enable_ssd_offload` (rather than
+`enable_offload`) to `true`, `enable_ssd_prefetch` to `false`, and
+`ssd_offload_path` to an absolute path under the controller view. The worker
+adds `rank_0` and must itself own the SSD replicas. Use the direct Store build
+and master settings above. The connector does not populate the SSD as a
+consumer. Whole blocks and layerwise objects have different keys. Each layer
+uses its own vLLM KV allocation. For an exact prompt hit, the worker restores
+the last complete block before forward so the recomputed token cannot race
+with an unaligned range read. Size the context budget for one full block.
+
+To verify with a fresh Store, run
+`tests/v1/kv_connector/mooncake_integration/verify_gpu_store.py` with
+`--runtime /etc/mooncake/tutti-xfer.yaml --initiator gpu --layerwise`, using
+the same environment as the check above. Omit `--layerwise` for whole blocks
+or use `--initiator cpu` with CPU queues. The check seeds local SSD objects
+from a reference generation and compares restored KV bytes and output tokens.
+
 ### Disaggregated Prefill-Decode (XpYd)
 
 In disaggregated prefill-decode mode, use `MultiConnector` to combine `MooncakeConnector` (point-to-point KV transfer) with `MooncakeStoreConnector` (shared KV cache pool). This enables both direct P2P transfer between prefiller and decoder, and cross-instance prefix cache sharing via the distributed store.

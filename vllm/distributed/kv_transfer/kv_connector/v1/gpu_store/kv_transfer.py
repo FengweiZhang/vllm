@@ -18,6 +18,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import 
     Backend,
     require_aligned_batch_results,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.direct_read import (
+    DirectReadError,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.buffer import MemoryLocation
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.metadata import ReqMeta
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.pool_keys import (
@@ -346,6 +349,12 @@ class KVTransferThread(threading.Thread):
                         return
                     continue
                 self._handle_request(request_data)
+            except DirectReadError as e:
+                # Do not publish completion or release blocks on unknown DMA state.
+                with self._request_submit_lock:
+                    self._fatal_error = e
+                logger.exception("Direct SSD receive stopped")
+                return
             except Exception as e:
                 with self._request_submit_lock:
                     self._fatal_error = e
@@ -1337,6 +1346,8 @@ class KVCacheStoreRecvingThread(_WholeBlockKVTransferThread):
     ) -> tuple[set[str], set[str]]:
         """Consume each completed receive with its failure status under the same
         lock."""
+        if isinstance(self._fatal_error, DirectReadError):
+            self.raise_if_failed()
         with self.done_task_lock:
             self.finished_requests.difference_update(preempted_req_ids)
             self.failed_requests.difference_update(preempted_req_ids)

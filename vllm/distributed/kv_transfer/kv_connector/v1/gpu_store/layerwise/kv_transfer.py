@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +16,10 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.base import (
     Backend,
     require_aligned_batch_results,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.backend.direct_read import (
+    DirectRead,
+    DirectReader,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.gpu_store.cuda_compat import (
     range_debug_enabled,
@@ -1001,6 +1007,13 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
         return True
 
 
+@dataclass
+class _PendingLayer:
+    meta: LayerRangeReqMeta
+    read: DirectRead
+    shared: SharedBlockData
+
+
 class KVCacheStoreLayerRecvingThread(KVTransferThread):
     def __init__(
         self,
@@ -1058,6 +1071,110 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 num_layers,
                 group_id=0,
             )
+
+    def run(self) -> None:
+        reader = getattr(self.m_store, "direct_reader", None)
+        if not isinstance(reader, DirectReader) or not reader.gpu:
+            return super().run()
+        try:
+            self._initialize_for_transfer()
+            self._run_direct(reader)
+        except Exception as exc:
+            self._fatal_error = exc
+            self._load_abort_event.set()
+            self.ready_event.set()
+            logger.exception("Direct SSD layer receiver stopped")
+            # Wake waiters so raise_if_failed() can report the cause. Never
+            # publish a successful layer or retry an uncertain DMA.
+            for event in self.layer_load_finished_events:
+                event.set()
+
+    def _run_direct(self, reader: DirectReader) -> None:
+        pending: deque[_PendingLayer] = deque()
+        queued: LayerLoadTask | None = None
+        stopping = False
+        while not stopping or pending:
+            if queued is None and not stopping:
+                try:
+                    item = self.request_queue.get(block=not pending)
+                except queue.Empty:
+                    pass
+                else:
+                    if item is None:
+                        stopping = True
+                        self.request_queue.task_done()
+                    else:
+                        queued = item
+            # A future layer's gate may depend on the current layer's event.
+            # Never block on it while an earlier GET still needs polling.
+            if queued is not None:
+                if self._stopping.is_set() or self._load_abort_event.is_set():
+                    self.layer_load_finished_events[queued.layer_id].set()
+                    self.request_queue.task_done()
+                    queued = None
+                elif queued.load_gate is None or queued.load_gate.wait(
+                    timeout=0 if pending else 0.1
+                ):
+                    pending.append(self._start_direct_layer(reader, queued))
+                    queued = None
+            for _ in range(len(pending)):
+                layer = pending.popleft()
+                with self._load_session_lock:
+                    if self._load_abort_event.is_set() or self._stopping.is_set():
+                        layer.read.cancel()
+                    result = layer.read.poll()
+                if result is None:
+                    pending.append(layer)
+                    continue
+                meta = layer.meta
+                _emit_range_debug_event(
+                    "load", meta.layer_id, meta.all_sizes, meta.all_offsets, result
+                )
+                failed = [i for i, value in enumerate(result) if value < 0]
+                if failed:
+                    self._mark_invalid_range_indices(meta, failed)
+                    self._load_abort_event.set()
+                if (
+                    meta.layer_id == self.final_layer_id
+                    and not self._load_abort_event.is_set()
+                ):
+                    for req_id, last in zip(
+                        meta.req_ids, layer.shared.is_last_chunks, strict=True
+                    ):
+                        if last:
+                            self.set_finished_request(req_id)
+                self.layer_load_finished_events[meta.layer_id].set()
+                self.request_queue.task_done()
+            if pending and (queued is not None or self.request_queue.empty()):
+                time.sleep(0.0001)
+
+    def _start_direct_layer(
+        self, reader: DirectReader, data: LayerLoadTask
+    ) -> _PendingLayer:
+        if data.compute_boundary is not None:
+            data.compute_boundary.synchronize()
+        if self.external_slot_release_waiter is not None:
+            self.external_slot_release_waiter(data.layer_id)
+        # Direct mode accepts one resident cache group, with one task per layer.
+        (task,) = data.transfer_tasks
+        shared = task.shared_block_data
+        if shared is None or data.wait_for_save_layers:
+            raise RuntimeError("Direct SSD reads require resident block-key metadata")
+        builder = (
+            self.group_builders[task.group_id]
+            if self.group_builders
+            else self.layer_batch_builder
+        )
+        meta = builder.build_addrs(shared, task.layer_idx_in_group)
+        if not isinstance(meta, LayerRangeReqMeta):
+            raise TypeError("Expected direct SSD range metadata")
+        meta.layer_id = data.layer_id
+        buffers, sizes, offsets = self._normalize_transfer_ranges(
+            meta.keys, meta.all_buffers, meta.all_sizes, meta.all_offsets
+        )
+        with self._load_session_lock:
+            read = reader.start(meta.keys, buffers, sizes, offsets)
+        return _PendingLayer(meta, read, shared)
 
     def build_shared_data(self, task: LayerTransferTask) -> SharedBlockData | None:
         """Pre-compute block rows shared by every layer in the task."""

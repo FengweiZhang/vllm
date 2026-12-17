@@ -614,17 +614,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def shutdown(self) -> None:
         if self._closed:
             return
-        threads = [
-            thread
-            for thread in (self.kv_send_thread, self.kv_recv_thread)
-            if thread is not None
-        ]
-        for thread in threads:
-            thread.stop()
-        for thread in threads:
-            if thread.is_alive():
-                thread.join()
+        self._stop_transfer_threads()
         try:
+            if self.direct_mode:
+                self._release_layerwise_requests_terminal(
+                    self._current_layerwise_request_ids
+                )
             if self._step_load_keys:
                 result = self.m_store.batch_remove_lease(list(self._step_load_keys))
                 if result != 0:
@@ -2264,14 +2259,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
-            if getattr(self, "layerwise_offload", False) or getattr(
-                self, "block_key_hybrid", False
+            if (
+                self.direct_mode
+                or getattr(self, "layerwise_offload", False)
+                or getattr(self, "block_key_hybrid", False)
             ):
                 self._check_hybrid_load_errors()
         except Exception:
             if hasattr(self, "_layer_load_aborted"):
                 self._layer_load_aborted.set()
-            if getattr(self, "block_key_hybrid", False):
+            if self.direct_mode or getattr(self, "block_key_hybrid", False):
                 load_gate.cancel()
                 # Range calls must finish before releasing their get sessions.
                 with suppress(Exception):
