@@ -480,17 +480,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _cuda_tail_ranges(self, group_id: int) -> dict[int, list[tuple[int, int]]]:
         """Map dense CUDA page bases to byte runs excluding the final token."""
-        ranges = {}
+        ranges: dict[int, list[tuple[int, int]]] = {}
         block_tokens = self.grouped_block_size[group_id]
         bases = set(self.group_kv_caches_base_addr[group_id])
-        for cache in self.kv_caches.values():
+        for name, cache in self.kv_caches.items():
             # State tuples and compressed pages have their own replay rules.
             if not isinstance(cache, torch.Tensor) or cache.ndim != 4:
                 continue
             blocks, heads, tokens, width = cache.shape
-            if not cache.numel() or tokens <= 1 or cache.data_ptr() not in bases:
+            if not cache.numel() or block_tokens <= 1 or cache.data_ptr() not in bases:
                 continue
-            scale = blocks // self.num_blocks
+            num_blocks = (
+                self._get_host_num_blocks(name)
+                if hasattr(self, "_get_host_num_blocks")
+                else None
+            ) or self.num_blocks
+            if not num_blocks or blocks % num_blocks != 0:
+                continue
+            scale = blocks // num_blocks
             if tokens * scale != block_tokens:
                 continue
             row = width * cache.element_size()
@@ -498,8 +505,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 # Head-strided pages have already been split into [B,N,C].
                 part_heads = heads if part.ndim == 4 else 1
                 page = part_heads * tokens * row
-                last = (scale - 1) * page
-                if part.stride(-2) == width:
+                physical_stride = part.stride(0) * part.element_size()
+                segmented = scale > 1 and physical_stride != page
+                base = (
+                    part.data_ptr() + (scale - 1) * physical_stride
+                    if segmented
+                    else part.data_ptr()
+                )
+                last = 0 if segmented else (scale - 1) * page
+                if tokens == 1:
+                    runs: list[tuple[int, int]] = []
+                elif part.stride(-2) == width:
                     runs = [
                         (last + h * tokens * row, (tokens - 1) * row)
                         for h in range(part_heads)
@@ -508,7 +524,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     runs = [(last, (tokens - 1) * part_heads * row)]
                 if last:
                     runs.insert(0, (0, last))
-                ranges[part.data_ptr()] = runs
+                ranges[base] = runs
         return ranges
 
     def _build_group_layer_builders(self) -> list[LayerBatchBuilder]:
